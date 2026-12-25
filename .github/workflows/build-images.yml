@@ -3,7 +3,7 @@ name: Build Custom Images (Push to GHCR)
 # 云端构建你的定制版镜像并推送到 GitHub Container Registry (ghcr.io/<你的用户名>/xianyu-xxx)。
 # 服务器端完全不在本地编译，只需在 .env.remote 设置：
 #   DEPLOY_MODE=pull
-#   IMAGE_REGISTRY=ghcr.io/<你的用户名>
+#   IMAGE_REGISTRY=ghcr.io/<你的用户名全小写>（例如 ghcr.io/sh-yj）
 #   IMAGE_TAG=latest
 # 然后执行: bash deploy_local_build.sh update
 # （如果仓库是私有仓库或服务器未登录 GHCR，先在服务器执行一次 docker login ghcr.io）
@@ -19,9 +19,6 @@ on:
     branches:
       - main
       - master
-
-env:
-  IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}/xianyu-
 
 jobs:
   build:
@@ -70,6 +67,10 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute lowercase image prefix
+        if: steps.filter.outputs.should_build == 'true'
+        run: echo "IMAGE_PREFIX=ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')/xianyu-" >> "$GITHUB_ENV"
 
       - name: Build and push ${{ matrix.name }}
         if: steps.filter.outputs.should_build == 'true'
