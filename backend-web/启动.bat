@@ -1,0 +1,6 @@
+@echo off
+chcp 65001 >nul
+echo [Backend-Web] 先停止已有进程...
+call "%~dp0停止.bat"
+echo [Backend-Web] 启动服务...
+.\.venv\Scripts\python.exe main.py

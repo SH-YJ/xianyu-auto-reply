@@ -1,0 +1,88 @@
+name: Build Custom Images (Push to GHCR)
+
+# 云端构建你的定制版镜像并推送到 GitHub Container Registry (ghcr.io/<你的用户名>/xianyu-xxx)。
+# 服务器端完全不在本地编译，只需在 .env.remote 设置：
+#   DEPLOY_MODE=pull
+#   IMAGE_REGISTRY=ghcr.io/<你的用户名>
+#   IMAGE_TAG=latest
+# 然后执行: bash deploy_local_build.sh update
+# （如果仓库是私有仓库或服务器未登录 GHCR，先在服务器执行一次 docker login ghcr.io）
+
+on:
+  workflow_dispatch:
+    inputs:
+      services:
+        description: "要构建的模块（all 或逗号分隔 backend-web,websocket,scheduler,frontend）"
+        required: true
+        default: "all"
+  push:
+    branches:
+      - main
+      - master
+
+env:
+  IMAGE_PREFIX: ghcr.io/${{ github.repository_owner }}/xianyu-
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: backend-web, dockerfile: ./backend-web/Dockerfile }
+          - { name: websocket, dockerfile: ./websocket/Dockerfile }
+          - { name: scheduler, dockerfile: ./scheduler/Dockerfile }
+          - { name: frontend, dockerfile: ./docker/frontend/Dockerfile }
+
+    steps:
+      - name: 判断是否需要构建该模块
+        id: filter
+        run: |
+          WANT="${{ github.event.inputs.services || 'all' }}"
+          if [ "${{ github.event_name }}" = "push" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          elif [ "$WANT" = "all" ] || echo ",$WANT," | grep -q ",${{ matrix.name }},"; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout code
+        if: steps.filter.outputs.should_build == 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        if: steps.filter.outputs.should_build == 'true'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        if: steps.filter.outputs.should_build == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        if: steps.filter.outputs.should_build == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push ${{ matrix.name }}
+        if: steps.filter.outputs.should_build == 'true'
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}${{ matrix.name }}:latest
+            ${{ env.IMAGE_PREFIX }}${{ matrix.name }}:${{ github.sha }}
+          build-args: |
+            NODE_MAX_OLD_SPACE_SIZE=3072
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
