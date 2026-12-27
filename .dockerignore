@@ -48,5 +48,12 @@ promotion/backend/logs/
 .ruff_cache
 **/backups
 **/static/uploads
-# 运行时敏感数据目录（密钥、管理员初始密码、连接配置等）
-**/data/
+# 运行时敏感数据目录（密钥、管理员初始密码、连接配置等）。
+# 注意：frontend/src/data/ 是源码数据目录（goofishRegions.json，前端构建依赖），
+# 不能被递归排除——因此不用 **/data 一刀切，逐个列出运行时数据目录。
+backend-web/data/
+websocket/data/
+scheduler/data/
+promotion/backend/data/
+launcher/data/
+data/
