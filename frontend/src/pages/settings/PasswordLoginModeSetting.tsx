@@ -187,6 +187,7 @@ export function PasswordLoginModeSetting({
           <Select
             value={selectedMode}
             disabled={saving || testing}
+            allowClear={false}
             onChange={(value) => handleModeChange(value as PasswordLoginMode)}
             className="w-full sm:w-44"
             options={[

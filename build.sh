@@ -89,6 +89,48 @@ echo "[信息] Compose: $DC"
 echo "[信息] 项目目录: $WORK_DIR"
 echo ""
 
+# ========== 随机密钥生成工具 ==========
+# 生成 32 位十六进制随机串（MySQL / Redis 密码）
+gen_hex_secret() {
+    local value=""
+    if command -v openssl >/dev/null 2>&1; then
+        value=$(openssl rand -hex 16 2>/dev/null || true)
+    fi
+    if [ -z "$value" ] && [ -r /dev/urandom ]; then
+        value=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \r\n' || true)
+    fi
+    if [ -z "$value" ] && command -v python3 >/dev/null 2>&1; then
+        value=$(python3 -c "import secrets; print(secrets.token_hex(16))" 2>/dev/null || true)
+    fi
+    # 不使用基于时间戳的可预测兜底；全部不可用时由 ensure_secret_section 报错中止
+    printf '%s' "$value"
+}
+
+# 生成 Fernet 兼容密钥（44 位 urlsafe base64，对应 32 字节随机数）
+gen_fernet_key() {
+    local value=""
+    if command -v python3 >/dev/null 2>&1; then
+        value=$(python3 -c "import base64,os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())" 2>/dev/null || true)
+    fi
+    if [ -z "$value" ] && command -v openssl >/dev/null 2>&1; then
+        value=$(openssl rand -base64 32 2>/dev/null | tr '+/' '-_' | tr -d '\n' || true)
+    fi
+    if [ -z "$value" ] && [ -r /dev/urandom ]; then
+        value=$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '\r\n' || true)
+    fi
+    value=$(printf '%s' "$value" | tr -d '\r\n' || true)
+    printf '%s' "$value"
+}
+
+ensure_secret_section() {
+    local name="$1"
+    local value="$2"
+    if [ -z "$value" ]; then
+        echo -e "${RED}错误: 无法生成随机的 ${name}，请安装 openssl 或确保 /dev/urandom 可读${NC}"
+        exit 1
+    fi
+}
+
 # ========== 生成 .env（首次） ==========
 generate_env() {
     if [ -f "$ENV_FILE" ]; then
@@ -100,17 +142,40 @@ generate_env() {
         p_redis=100; p_captcha=1; p_maxconn=200; p_redis_aof=no
     fi
     echo -e "${YELLOW}[提示] 首次构建，生成默认 .env 配置${NC}"
-    cat > "$ENV_FILE" << ENVEOF
+    MYSQL_ROOT_PASSWORD=$(gen_hex_secret || true)
+    MYSQL_PASSWORD=$(gen_hex_secret || true)
+    REDIS_PASSWORD=$(gen_hex_secret || true)
+    SECRET_ENCRYPTION_KEY=$(gen_fernet_key || true)
+    ADMIN_INITIAL_PASSWORD=$(gen_hex_secret || true)
+    ensure_secret_section "MYSQL_ROOT_PASSWORD" "$MYSQL_ROOT_PASSWORD"
+    ensure_secret_section "MYSQL_PASSWORD" "$MYSQL_PASSWORD"
+    ensure_secret_section "REDIS_PASSWORD" "$REDIS_PASSWORD"
+    ensure_secret_section "SECRET_ENCRYPTION_KEY" "$SECRET_ENCRYPTION_KEY"
+    ensure_secret_section "ADMIN_INITIAL_PASSWORD" "$ADMIN_INITIAL_PASSWORD"
+    if [ "${#SECRET_ENCRYPTION_KEY}" -ne 44 ]; then
+        echo -e "${RED}错误: 生成的 SECRET_ENCRYPTION_KEY 格式无效（应为 44 位 urlsafe base64）${NC}"
+        exit 1
+    fi
+    # .env 含数据库密码与加密主密钥，写入前收紧 umask（secrets 落盘瞬间即为 0600）
+    ( umask 077; cat > "$ENV_FILE" << ENVEOF
 # ==========================================
 # 闲鱼自动回复系统 - 环境变量配置（本地构建）
 # ==========================================
 
 # MySQL数据库
-MYSQL_ROOT_PASSWORD=xianyu@2026
+# 以下密码为首次部署随机生成，请妥善备份本文件
+MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD}
 MYSQL_DATABASE=xianyu_data
 MYSQL_USER=xianyu
-MYSQL_PASSWORD=xianyu@2026
+MYSQL_PASSWORD=${MYSQL_PASSWORD}
 MYSQL_MAX_CONNECTIONS=${p_maxconn}
+
+# 敏感字段加密主密钥（Fernet，44 位 urlsafe base64；用于加密闲鱼 Cookie / 登录密码 / 代理密码 / 分销秘钥 / AI密钥）
+# 重要：务必妥善备份 SECRET_ENCRYPTION_KEY！丢失或更换将无法解密已加密的凭证（需逐个重新登录闲鱼账号）
+SECRET_ENCRYPTION_KEY=${SECRET_ENCRYPTION_KEY}
+
+# 默认管理员初始密码（仅在数据库首次创建 admin 用户时生效；请登录后立即修改）
+ADMIN_INITIAL_PASSWORD=${ADMIN_INITIAL_PASSWORD}
 
 # 数据库连接池（按各服务实际并发设默认值，峰值合计约 150，远低于 MySQL 最大连接数；
 # 消息高峰需要更多连接时用环境变量按服务上调）
@@ -127,7 +192,7 @@ DB_POOL_USE_LIFO=true
 DB_CONNECT_TIMEOUT=10
 
 # Redis
-REDIS_PASSWORD=xianyu@2026
+REDIS_PASSWORD=${REDIS_PASSWORD}
 REDIS_DB=0
 # 低内存模式建议设 no（避免 AOF 重写 fork 导致内存翻倍）；默认由 LOW_MEM 控制
 REDIS_APPENDONLY=${p_redis_aof}
@@ -145,6 +210,9 @@ REDIS_STARTUP_RETRY_BASE_DELAY=1
 REDIS_STARTUP_RETRY_CAP_DELAY=10
 
 # 说明：JWT 密钥由数据库统一托管（首次启动自动生成并持久化），无需在此配置
+
+# CORS 允许来源（逗号分隔；生产经 Nginx 同源代理无需跨域，不要在生产环境配置为 *）
+CORS_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
 
 # 端口
 FRONTEND_PORT=9000
@@ -166,6 +234,8 @@ RATE_INTERVAL=20
 # 验证码并发数
 MAX_CAPTCHA_CONCURRENT=${p_captcha}
 ENVEOF
+    )
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
     echo -e "${GREEN}✓ 已生成 .env 文件，如需修改请编辑后重新运行${NC}"
     echo ""
     # 重新设置 DC_CMD 以包含 env-file
@@ -241,7 +311,7 @@ start_services() {
     echo "  WebSocket:    http://localhost:8090"
     echo "  Scheduler:    http://localhost:8091"
     echo ""
-    echo "默认账号: admin / admin123"
+    echo "默认账号: admin（初始密码见首次启动日志，或通过 ADMIN_INITIAL_PASSWORD 指定）"
     echo ""
     echo "常用命令："
     echo "  查看日志: bash $0 logs"

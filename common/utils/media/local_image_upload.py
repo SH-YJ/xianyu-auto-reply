@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import uuid
 from pathlib import Path
 from typing import Optional, Tuple, Union
@@ -112,13 +113,16 @@ async def read_image_with_size_check(
     Raises:
         ImageUploadError: 字节数超过 ``max_size``。
     """
-    content = await image.read()
-    if max_size and max_size > 0 and len(content) > max_size:
-        size_mb = max_size / (1024 * 1024)
-        # 对 5MB 这类整数做整型展示，避免 "5.0MB"
-        size_text = f"{size_mb:.0f}" if size_mb.is_integer() else f"{size_mb:.1f}"
-        raise ImageUploadError(f"图片大小不能超过{size_text}MB")
-    return content
+    if max_size and max_size > 0:
+        # 只多读 1 字节用于判断是否超限，避免把超大文件全量读入内存
+        content = await image.read(max_size + 1)
+        if len(content) > max_size:
+            size_mb = max_size / (1024 * 1024)
+            # 对 5MB 这类整数做整型展示，避免 "5.0MB"
+            size_text = f"{size_mb:.0f}" if size_mb.is_integer() else f"{size_mb:.1f}"
+            raise ImageUploadError(f"图片大小不能超过{size_text}MB")
+        return content
+    return await image.read()
 
 
 def build_unique_filename(
@@ -142,7 +146,10 @@ def build_unique_filename(
     ext = safe_image_ext(original_filename)
     uid = uuid.uuid4().hex[:8] if short_uuid else uuid.uuid4().hex
     if prefix:
-        return f"{prefix}_{uid}{ext}"
+        # 前缀只允许安全字符并截断，防止调用方传入路径分隔符等异常内容
+        safe_prefix = re.sub(r"[^A-Za-z0-9_-]", "_", str(prefix))[:96]
+        if safe_prefix:
+            return f"{safe_prefix}_{uid}{ext}"
     return f"{uid}{ext}"
 
 

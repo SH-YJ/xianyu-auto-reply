@@ -102,7 +102,7 @@ def parse_generated_items(text: str, expect: int) -> List[Dict[str, Any]]:
 
 
 async def generate_text_batch(
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient | None,
     config: AiListingConfig,
     params: Dict[str, Any],
     keyword: str,
@@ -111,7 +111,7 @@ async def generate_text_batch(
     """生成一批文案
 
     Args:
-        client: 复用的 httpx 客户端。
+        client: 兼容保留参数（chat_completion 内部自行创建固定 IP 客户端）。
         config: AI 铺货配置。
         params: 任务参数快照。
         keyword: 生成主题。

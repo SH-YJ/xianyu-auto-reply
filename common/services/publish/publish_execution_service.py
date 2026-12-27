@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from common.db.session import async_session_maker
 from common.models.xy_account import XYAccount
 from common.services.items.item_service import ItemService
+from common.utils.account.cookie_refresh import save_account_cookies_delta
 from common.services.accounts.account_capability_service import resolve_publish_capability
 from common.services.publish.publish_address_service import PublishAddressService
 from common.services.publish.publish_log_service import PublishLogService
@@ -326,7 +327,6 @@ async def execute_single_publish(
     pub_error = None
     publish_unknown = False
     publish_call_started = False
-    refreshed_cookie: str | None = None
     try:
         # 读取本地账号属性（登录时检测/账号管理页手动刷新落库），本地未检测时才实时探测
         capability = await resolve_publish_capability(account, cookie=cookies_str)
@@ -369,8 +369,10 @@ async def execute_single_publish(
         # mtop 令牌刷新可能返回合并后的 Cookie，后续发布后的同步必须继续使用该账号的新 Cookie。
         refreshed_cookies = result.get("cookies_str")
         if refreshed_cookies and refreshed_cookies != account.cookie:
-            account.cookie = refreshed_cookies
-            refreshed_cookie = refreshed_cookies
+            # 只把本次变化的字段在行锁保护下合并写回数据库：使用独立会话立即落库，
+            # 不依赖调用方会话提交（手动发布失败或商品列表未变化时后续流程可能不会提交）；
+            # 内存账号对象同步为合并结果且不标记为脏，避免调用方会话提交时整体覆盖
+            await save_account_cookies_delta(account, refreshed_cookies, owner_id=user_id)
         publish_unknown = is_auto_relist_publish and publish_call_started and bool(
             result and (result.get("unknown") or result.get("_request_status_unknown"))
         )
@@ -384,26 +386,6 @@ async def execute_single_publish(
     if not isinstance(result, dict):
         publish_unknown = is_auto_relist_publish and publish_call_started
         result = {"success": False, "message": "发布接口未返回有效结果"}
-
-    # 手动发布失败或商品列表没有发生变化时，后续流程可能不会提交调用方会话；
-    # Cookie 刷新必须使用独立会话显式落库，确保下一次任务不会继续使用旧令牌。
-    if refreshed_cookie:
-        try:
-            async with async_session_maker() as cookie_session:
-                cookie_result = await cookie_session.execute(
-                    select(XYAccount).where(
-                        XYAccount.account_id == account.account_id,
-                        XYAccount.owner_id == user_id,
-                    )
-                )
-                cookie_account = cookie_result.scalars().first()
-                if cookie_account:
-                    cookie_account.cookie = refreshed_cookie
-                    await cookie_session.commit()
-        except Exception as cookie_exc:
-            logger.error(
-                f"发布后保存刷新 Cookie 失败: account_id={account.account_id}, error={cookie_exc}"
-            )
 
     try:
         async with async_session_maker() as fresh_session:

@@ -35,14 +35,20 @@ class BaseConfig(BaseSettings):
     log_level: str = Field(default="INFO")
 
     # SQL 日志开关：开启后会在每条 SQL 执行前打印拼接好参数的完整 SQL。
-    # 默认开启，便于开发与 Docker 环境排查；高并发生产环境如需降低开销可设为 false。
-    sql_echo: bool = Field(default=True)
+    # 默认关闭：逐条回显 SQL 有性能与敏感信息泄露风险；开发排查时在 .env 中设为 true 即可。
+    sql_echo: bool = Field(default=False)
 
     # 敏感字段加密主密钥（Fernet urlsafe base64）：
     # - 三个来源均可：真实环境变量 / 服务目录下的 .env（pydantic 自动读取）/ 代码内默认空
     # - 留空 = 敏感字段明文存储（与历史行为一致，不会导致启动失败）
     # - 供 common/utils/secret_crypto.py 使用；更换/丢失会导致已加密凭证无法解密
     secret_encryption_key: str = Field(default="")
+
+    # 默认管理员（首次建库时创建的 admin）初始密码：
+    # - 环境变量 ADMIN_INITIAL_PASSWORD 或服务目录下的 .env 均可；留空 = 随机生成并写入
+    #   data/admin_initial_password.txt（日志只输出文件路径）
+    # - 必须满足密码强度策略，否则记录 error 并改用随机密码
+    admin_initial_password: str = Field(default="", repr=False)
 
     # 数据库配置
     mysql_host: str = Field(default="localhost")
@@ -104,8 +110,9 @@ class BaseConfig(BaseSettings):
     
     # JWT配置（用于安全模块）
     # 注意：jwt_secret_key 由数据库统一托管（backend-web 启动时自动生成并持久化），
-    # 此处 default 仅作占位，运行期会被数据库中的值覆盖；请勿依赖环境变量配置该值。
-    jwt_secret_key: str = Field(default="change-me", repr=False)
+    # 此处 default 留空（不内置任何可用于签名的默认密钥），运行期会被数据库中的值覆盖；
+    # 请勿依赖环境变量配置该值。
+    jwt_secret_key: str = Field(default="", repr=False)
     jwt_algorithm: str = Field(default="HS256")
     access_token_expire_minutes: int = Field(default=30)
     refresh_token_expire_minutes: int = Field(default=60 * 24 * 7)

@@ -27,9 +27,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from common.db.session import async_session_maker
 from common.models.scheduled_login_renew_log import ScheduledLoginRenewLog
 from common.models.xy_account import XYAccount
-from common.utils.account.cookie_refresh import clear_cookie_refresh_snapshot
+from common.utils.account.cookie_refresh import (
+    apply_cookie_updates_to_account,
+    clear_cookie_refresh_snapshot,
+    extract_cookies_from_response,
+)
+from common.utils.account.proxy import get_account_proxy_route
 from common.utils.xianyu.xianyu_utils import trans_cookies, generate_sign
 from common.utils.temporal.time_utils import get_beijing_now_naive
+from sqlalchemy.orm.attributes import set_committed_value
 
 
 class LoginRenewTaskService:
@@ -190,8 +196,14 @@ class LoginRenewTaskService:
             
             # 如果获取到新Cookie，更新数据库
             if new_cookies and new_cookies != cookies_str:
-                account.cookie = new_cookies
-                account.metadata_json = clear_cookie_refresh_snapshot(account.metadata_json)
+                # Cookie 字段已在请求阶段经行锁保护合并写回数据库；这里只同步内存账号对象（不标记为脏），
+                # 避免本次会话提交时用整串覆盖数据库中其它路径刚写入的字段
+                set_committed_value(account, "cookie", new_cookies)
+                set_committed_value(
+                    account,
+                    "metadata_json",
+                    clear_cookie_refresh_snapshot(account.metadata_json),
+                )
                 account.last_refresh_at = get_beijing_now_naive()
                 session.add(account)
                 await session.commit()
@@ -276,12 +288,15 @@ class LoginRenewTaskService:
         }
         
         try:
-            async with aiohttp.ClientSession() as http_session:
+            # 账号配置了代理时走代理，与长连接保持同一出口 IP
+            proxy_route = await get_account_proxy_route(account_id)
+            async with aiohttp.ClientSession(connector=proxy_route.connector) as http_session:
                 async with http_session.post(
                     'https://h5api.m.goofish.com/h5/mtop.taobao.idlemessage.pc.loginuser.get/1.0/',
                     params=params,
                     data={'data': data_val},
                     headers=headers,
+                    proxy=proxy_route.request_proxy,
                     timeout=aiohttp.ClientTimeout(total=20)
                 ) as response:
                     res_json = await response.json()
@@ -291,9 +306,9 @@ class LoginRenewTaskService:
                     
                     logger.info(f"【{self.task_name}】账号 {account_id} 接口返回: ret={ret}")
                     
-                    # 提取set-cookie，合并更新Cookie
-                    new_cookies_str = self._handle_set_cookie_response(
-                        response, cookies_str
+                    # 提取set-cookie中的字段增量，在行锁保护下合并写回数据库
+                    new_cookies_str = await self._merge_response_cookies(
+                        account_id, response, cookies_str
                     )
                     
                     # 成功
@@ -355,44 +370,39 @@ class LoginRenewTaskService:
                 "new_cookies": None
             }
 
-    def _handle_set_cookie_response(
+    async def _merge_response_cookies(
         self,
+        account_id: str,
         response,
         original_cookies_str: str
     ) -> Optional[str]:
         """
-        从响应的set-cookie头中提取新Cookie并合并更新
+        提取响应 Set-Cookie 中的 Cookie 字段增量，在数据库行锁保护下合并写回
         
         Returns:
-            更新后的Cookie字符串，如果没有更新则返回None
+            合并后的 Cookie 字符串（内存与数据库一致）；响应没有下发有效的新 Cookie 时返回 None
         """
         try:
-            # 获取响应头中的set-cookie
-            set_cookies = response.headers.getall('Set-Cookie', [])
-            if not set_cookies:
+            # 与原逻辑一致：忽略取值为空的 Cookie（不下发删除语义）
+            new_cookies = {
+                name: value
+                for name, value in extract_cookies_from_response(response).items()
+                if value
+            }
+            if not new_cookies:
                 return None
-            
-            # 解析原始Cookie
-            original_cookies = trans_cookies(original_cookies_str)
-            
-            # 解析新的Cookie
-            for cookie_str in set_cookies:
-                # 提取cookie名和值
-                if '=' in cookie_str:
-                    cookie_part = cookie_str.split(';')[0]
-                    if '=' in cookie_part:
-                        key, value = cookie_part.split('=', 1)
-                        key = key.strip()
-                        value = value.strip()
-                        if key and value:
-                            original_cookies[key] = value
-            
-            # 重新组装Cookie字符串
-            new_cookies_str = '; '.join([f"{k}={v}" for k, v in original_cookies.items()])
-            return new_cookies_str
+
+            merged_cookies_str, saved = await apply_cookie_updates_to_account(
+                account_id, original_cookies_str, new_cookies
+            )
+            logger.info(
+                f"【{self.task_name}】账号 {account_id} 从Set-Cookie合并了 "
+                f"{len(new_cookies)} 个字段，{'已写入数据库' if saved else '但写入数据库失败'}"
+            )
+            return merged_cookies_str
             
         except Exception as e:
-            logger.error(f"【{self.task_name}】解析set-cookie失败: {e}")
+            logger.error(f"【{self.task_name}】账号 {account_id} 解析set-cookie失败: {e}")
             return None
 
     async def _log_result(

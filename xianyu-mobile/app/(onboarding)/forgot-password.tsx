@@ -103,8 +103,8 @@ export default function ForgotPasswordScreen() {
       Alert.alert('提示', '请输入新密码');
       return;
     }
-    if (newPassword.length < 6) {
-      Alert.alert('提示', '密码长度至少 6 位');
+    if (newPassword.length < 8) {
+      Alert.alert('提示', '密码长度至少 8 位');
       return;
     }
     if (newPassword !== confirmPassword) {

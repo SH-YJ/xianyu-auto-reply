@@ -118,11 +118,20 @@ export async function getAccountDetailsPaginated(
     '/api/v1/cookies/details/paginated',
     { params: { query: { page, page_size: pageSize } } },
   )) as { data?: unknown; error?: unknown };
-  const body = unwrapData<unknown>(data);
+  // 后端返回 { success, data: [...], total, page, page_size, total_pages }；
+  // unwrapData 会丢弃外层 total，必须先检查原始响应对象
+  const raw = data;
+  if (raw && typeof raw === 'object' && Array.isArray((raw as { data?: unknown }).data)) {
+    const obj = raw as { data: unknown[]; total?: number };
+    const arr = obj.data as AccountDetail[];
+    return { data: arr, total: typeof obj.total === 'number' ? obj.total : arr.length };
+  }
+  // 兼容 unwrapData 后的数组 / { data: [...], total } 等旧结构
+  const body = unwrapData<unknown>(raw);
   if (body && typeof body === 'object' && 'data' in body) {
     const obj = body as { data: unknown; total?: number };
     const arr = Array.isArray(obj.data) ? (obj.data as AccountDetail[]) : [];
-    return { data: arr, total: obj.total ?? arr.length };
+    return { data: arr, total: typeof obj.total === 'number' ? obj.total : arr.length };
   }
   if (Array.isArray(body)) {
     return { data: body as AccountDetail[], total: body.length };

@@ -16,11 +16,11 @@ from typing import Optional
 
 import aiohttp
 from loguru import logger
-from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.db.redis_client import get_redis_client
-from common.models.xy_account import XYAccount
+from common.utils.account.cookie_refresh import apply_cookie_updates_to_account
+from common.utils.account.proxy import get_account_proxy_route
 from common.utils.xianyu.xianyu_utils import generate_sign, trans_cookies
 
 # Redis缓存键前缀
@@ -207,22 +207,26 @@ async def _fetch_user_info_from_api(
             "cookie": cookies_str.replace("\n", "").replace("\r", ""),
         }
 
-        async with aiohttp.ClientSession() as http_session:
+        # 账号配置了代理时走代理，与长连接保持同一出口 IP
+        proxy_route = await get_account_proxy_route(account_id)
+        async with aiohttp.ClientSession(connector=proxy_route.connector) as http_session:
             async with http_session.post(
                 USER_QUERY_URL,
                 params=params,
                 data={"data": data_val},
                 headers=headers,
+                proxy=proxy_route.request_proxy,
                 timeout=aiohttp.ClientTimeout(total=20),
             ) as response:
                 res_json = await response.json()
 
-                # 处理响应中的 set-cookie，合并更新到数据库
-                new_cookies_str = _handle_response_cookies(response, cookies_str)
-                if new_cookies_str and new_cookies_str != cookies_str:
-                    await _update_account_cookies(db, account_id, new_cookies_str)
-                    # 后续重试使用新cookie
-                    cookies_str = new_cookies_str
+                # 响应 Set-Cookie 中的新字段在数据库行锁保护下合并写回（不用整串覆盖），
+                # 后续重试使用合并后的 Cookie
+                response_cookies = _extract_response_cookies(response)
+                if response_cookies:
+                    cookies_str, _cookie_saved = await apply_cookie_updates_to_account(
+                        account_id, cookies_str, response_cookies
+                    )
 
                 ret = res_json.get("ret", [])
                 ret_str = ret[0] if ret else ""
@@ -264,24 +268,24 @@ async def _fetch_user_info_from_api(
         return None
 
 
-def _handle_response_cookies(response, original_cookies_str: str) -> Optional[str]:
+def _extract_response_cookies(response) -> dict[str, str]:
     """
-    处理响应中的 set-cookie 头，合并到原始Cookie
+    提取响应 set-cookie 头中的 Cookie 字段
+
+    与原逻辑一致：忽略取值为空的 Cookie。
 
     Args:
         response: HTTP响应对象
-        original_cookies_str: 原始Cookie字符串
 
     Returns:
-        合并后的Cookie字符串，无更新返回None
+        Cookie 字段字典，无更新返回空字典
     """
     try:
         set_cookies = response.headers.getall("Set-Cookie", [])
         if not set_cookies:
-            return None
+            return {}
 
-        original_cookies = trans_cookies(original_cookies_str)
-
+        new_cookies: dict[str, str] = {}
         for cookie_str in set_cookies:
             if "=" in cookie_str:
                 cookie_part = cookie_str.split(";")[0]
@@ -290,34 +294,8 @@ def _handle_response_cookies(response, original_cookies_str: str) -> Optional[st
                     key = key.strip()
                     value = value.strip()
                     if key and value:
-                        original_cookies[key] = value
-
-        new_str = "; ".join([f"{k}={v}" for k, v in original_cookies.items()])
-        return new_str
+                        new_cookies[key] = value
+        return new_cookies
     except Exception as e:
         logger.warning(f"处理头像响应Cookie失败: {e}")
-        return None
-
-
-async def _update_account_cookies(
-    db: AsyncSession, account_id: str, new_cookies_str: str
-) -> None:
-    """
-    更新账号Cookie到数据库
-
-    Args:
-        db: 数据库会话
-        account_id: 账号ID
-        new_cookies_str: 新的Cookie字符串
-    """
-    try:
-        await db.execute(
-            update(XYAccount)
-            .where(XYAccount.account_id == account_id)
-            .values(cookie=new_cookies_str)
-        )
-        await db.commit()
-        logger.info(f"【{account_id}】头像查询后已更新Cookie到数据库")
-    except Exception as e:
-        logger.warning(f"【{account_id}】更新Cookie到数据库失败: {e}")
-        await db.rollback()
+        return {}

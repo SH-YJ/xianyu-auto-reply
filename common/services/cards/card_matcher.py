@@ -56,6 +56,40 @@ class CardMatcher:
         """
         self.session = session
 
+    async def _validate_catalog_items_for_owner(
+        self,
+        item_ids: List[str],
+        effective_user_id: int,
+    ) -> None:
+        """校验商品归属：目录内商品必须属于该用户；目录外的孤儿 item_id 仅当已有
+        该用户的历史关联记录时放行，避免破坏历史数据保存，同时禁止绑定他人/未知商品。
+
+        Raises:
+            ValueError: 存在归属他人或既不在目录也无历史关联的商品
+        """
+        clean_item_ids = list({i for i in (item_ids or []) if i})
+        if not clean_item_ids:
+            return
+        item_owner_rows = (await self.session.execute(
+            select(XYCatalogItem.item_id, XYCatalogItem.owner_id).where(
+                XYCatalogItem.item_id.in_(clean_item_ids)
+            )
+        )).all()
+        if any(row[1] != effective_user_id for row in item_owner_rows):
+            raise ValueError("商品不存在或无权操作")
+        catalog_item_ids = {row[0] for row in item_owner_rows}
+        missing_ids = [iid for iid in clean_item_ids if iid not in catalog_item_ids]
+        if missing_ids:
+            legacy_rows = (await self.session.execute(
+                select(CardItemRelation.item_id).where(
+                    CardItemRelation.item_id.in_(missing_ids),
+                    CardItemRelation.user_id == effective_user_id,
+                )
+            )).all()
+            legacy_ids = {row[0] for row in legacy_rows}
+            if any(iid not in legacy_ids for iid in missing_ids):
+                raise ValueError("商品不存在或无权操作")
+
     async def get_cards_by_item_id(
         self,
         item_id: str,
@@ -136,7 +170,11 @@ class CardMatcher:
                 best_by_id[cid] = c
         return [best_by_id[cid] for cid in order]
 
-    async def get_all_cards_by_item_id(self, item_id: str) -> List[Dict[str, Any]]:
+    async def get_all_cards_by_item_id(
+        self,
+        item_id: str,
+        user_id: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
         """
         获取商品关联的所有卡券（管理展示用，不过滤启用状态和规格）
         
@@ -147,10 +185,20 @@ class CardMatcher:
         
         Args:
             item_id: 商品ID
+            user_id: 用户ID；非 None 时校验商品归属并只返回该用户的卡券
             
         Returns:
             所有关联的卡券字典列表（含 card_source, dock_record_id）
         """
+        conditions = [CardItemRelation.item_id == item_id]
+        if user_id is not None:
+            # 商品属于其他用户时直接拒绝，避免探测他人商品配置
+            owner_rows = (await self.session.execute(
+                select(XYCatalogItem.owner_id).where(XYCatalogItem.item_id == item_id)
+            )).all()
+            if any(row[0] != user_id for row in owner_rows):
+                return []
+
         # 1. 优先从关联表查询（不过滤 enabled），同时取出 source 和 dock_record_id
         stmt = (
             select(Card, CardItemRelation.source, CardItemRelation.dock_record_id)
@@ -158,9 +206,7 @@ class CardMatcher:
                 CardItemRelation,
                 Card.id == CardItemRelation.card_id,
             )
-            .where(
-                CardItemRelation.item_id == item_id,
-            )
+            .where(*conditions)
         )
         result = await self.session.execute(stmt)
         rows = result.all()
@@ -168,6 +214,53 @@ class CardMatcher:
         # 关联表是唯一事实来源；无关联记录即视为该商品未关联卡券
         if not rows:
             return []
+
+        if user_id is not None:
+            # 自有卡券按 Card.user_id 归属过滤；对接卡券的 Card 属于供应商，
+            # 需要当前用户持有对应的合法 DockRecord（id、card_id、level 均匹配）才保留。
+            dock_candidates: Dict[int, tuple] = {}
+            candidate_card_ids: set = set()
+            for row in rows:
+                card = row[0]
+                source = row[1] or "own"
+                dock_record_id = row[2]
+                if card.user_id == user_id:
+                    continue
+                if source in ("dock_l1", "dock_l2") and dock_record_id:
+                    dock_candidates[dock_record_id] = (card.id, source)
+                    candidate_card_ids.add(card.id)
+
+            valid_dock_pairs: set = set()
+            if dock_candidates:
+                from common.models.dock_record import DockRecord
+                dock_rows = (await self.session.execute(
+                    select(DockRecord.id, DockRecord.card_id, DockRecord.level).where(
+                        DockRecord.user_id == user_id,
+                        DockRecord.id.in_(list(dock_candidates.keys())),
+                        DockRecord.card_id.in_(list(candidate_card_ids)),
+                        DockRecord.status == True,  # noqa: E712
+                        DockRecord.owner_disabled == False,  # noqa: E712
+                    )
+                )).all()
+                for dock_id, dock_card_id, dock_level in dock_rows:
+                    candidate = dock_candidates.get(dock_id)
+                    if not candidate:
+                        continue
+                    expected_level = 1 if candidate[1] == "dock_l1" else 2
+                    if dock_card_id == candidate[0] and dock_level == expected_level:
+                        valid_dock_pairs.add((dock_id, dock_card_id))
+
+            rows = [
+                row for row in rows
+                if row[0].user_id == user_id
+                or (
+                    (row[1] or "own") in ("dock_l1", "dock_l2")
+                    and row[2] is not None
+                    and (row[2], row[0].id) in valid_dock_pairs
+                )
+            ]
+            if not rows:
+                return []
 
         cards_out = []
         for row in rows:
@@ -177,16 +270,27 @@ class CardMatcher:
             cards_out.append(card_dict)
         return cards_out
 
-    async def get_card_item_ids(self, card_id: int) -> List[str]:
+    async def get_card_item_ids(
+        self,
+        card_id: int,
+        user_id: Optional[int] = None,
+    ) -> List[str]:
         """
         获取卡券关联的所有商品ID列表
         
         Args:
             card_id: 卡券ID
+            user_id: 用户ID；非 None 时要求卡券属于该用户
             
         Returns:
             商品ID列表
         """
+        if user_id is not None:
+            owned = (await self.session.execute(
+                select(Card.id).where(Card.id == card_id, Card.user_id == user_id)
+            )).first()
+            if not owned:
+                return []
         stmt = select(CardItemRelation.item_id).where(
             CardItemRelation.card_id == card_id
         )
@@ -368,7 +472,7 @@ class CardMatcher:
     async def update_card_item_relations(
         self,
         card_id: int,
-        user_id: int,
+        user_id: Optional[int],
         item_ids: List[str],
     ) -> Dict[str, int]:
         """
@@ -376,31 +480,46 @@ class CardMatcher:
         
         Args:
             card_id: 卡券ID
-            user_id: 用户ID
+            user_id: 用户ID；None 表示管理员作用域（按卡券真实归属写入）
             item_ids: 新的商品ID列表
             
         Returns:
             {"added": 新增数量, "removed": 删除数量}
         """
-        card = (await self.session.execute(select(Card).where(Card.id == card_id))).scalars().first()
-        if not card:
-            raise ValueError("卡券不存在或已被删除，请刷新后重试")
+        if user_id is None:
+            card = (await self.session.execute(
+                select(Card).where(Card.id == card_id)
+            )).scalars().first()
+            if not card:
+                raise ValueError("卡券不存在或无权操作")
+            effective_user_id = card.user_id
+        else:
+            card = (await self.session.execute(
+                select(Card).where(Card.id == card_id, Card.user_id == user_id)
+            )).scalars().first()
+            if not card:
+                raise ValueError("卡券不存在或无权操作")
+            effective_user_id = user_id
+
+        # 目标商品必须存在于目录且属于目标用户（或目录外孤儿商品已有该用户历史关联）
+        # 先做归属校验，避免对他人商品在后续校验中返回商品已有卡券名称等信息。
+        await self._validate_catalog_items_for_owner(item_ids, effective_user_id)
 
         # 先校验同来源同规格唯一（发货只认唯一匹配），校验不过直接拒绝，避免删旧关联后才报错
         await self._validate_card_items_unique(card, item_ids)
         # 先判断目标商品是否多规格：单规格商品不能绑定多规格卡券
         await self._validate_item_multi_spec_compatibility(item_ids, [card_id])
 
-        # 删除旧关联
+        # 删除旧关联（限定归属目标用户，避免影响其他用户在该卡券下的关联记录）
         delete_result = await self.session.execute(
-            text("DELETE FROM xy_card_item_relations WHERE card_id = :card_id"),
-            {"card_id": card_id}
+            text("DELETE FROM xy_card_item_relations WHERE card_id = :card_id AND user_id = :user_id"),
+            {"card_id": card_id, "user_id": effective_user_id}
         )
         removed = delete_result.rowcount
         
         # 插入新关联（executemany 一次往返；added 语义与原实现一致：计非空 item_id 数）
         params = [
-            {"user_id": user_id, "card_id": card_id, "item_id": item_id}
+            {"user_id": effective_user_id, "card_id": card_id, "item_id": item_id}
             for item_id in item_ids
             if item_id
         ]
@@ -471,7 +590,7 @@ class CardMatcher:
     async def update_item_card_relations(
         self,
         item_id: str,
-        user_id: int,
+        user_id: Optional[int],
         card_relations: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, int]:
         """
@@ -479,29 +598,83 @@ class CardMatcher:
 
         Args:
             item_id: 商品ID
-            user_id: 用户ID
+            user_id: 用户ID；None 表示管理员作用域（按商品真实归属写入）
             card_relations: 卡券关联列表，每个元素含 card_id, source, dock_record_id
 
         Returns:
             {"added": 新增数量, "removed": 删除数量}
         """
+        if user_id is None:
+            # 管理员作用域：商品必须存在于目录且 owner 唯一，按商品真实 owner 写入
+            item_owner_rows = (await self.session.execute(
+                select(XYCatalogItem.owner_id).where(XYCatalogItem.item_id == item_id)
+            )).all()
+            owner_ids = {row[0] for row in item_owner_rows if row[0] is not None}
+            if len(owner_ids) != 1:
+                raise ValueError("商品不存在或无权操作")
+            effective_user_id = next(iter(owner_ids))
+        else:
+            effective_user_id = user_id
+            # 目录内商品必须归属用户；目录外孤儿 item_id 仅放行已有该用户历史关联的记录
+            await self._validate_catalog_items_for_owner([item_id], effective_user_id)
+
+        # 先校验卡券归属与对接关系合法，校验不过直接拒绝，避免删旧关联后才报错
+        relations = card_relations or []
+        given_card_ids = list({rel.get("card_id") for rel in relations if rel.get("card_id")})
+        card_owner_map: Dict[int, int] = {}
+        if given_card_ids:
+            card_rows = (await self.session.execute(
+                select(Card.id, Card.user_id).where(Card.id.in_(given_card_ids))
+            )).all()
+            card_owner_map = {row[0]: row[1] for row in card_rows}
+            if any(cid not in card_owner_map for cid in given_card_ids):
+                raise ValueError("存在无效的卡券，请刷新后重试")
+
+        from common.models.dock_record import DockRecord
+        for rel in relations:
+            card_id = rel.get("card_id")
+            if not card_id:
+                continue
+            source = rel.get("source") or "own"
+            if source == "own":
+                if card_owner_map.get(card_id) != effective_user_id:
+                    raise ValueError("存在无权操作的卡券")
+            elif source in ("dock_l1", "dock_l2"):
+                expected_level = 1 if source == "dock_l1" else 2
+                dock_record_id = rel.get("dock_record_id")
+                if not dock_record_id:
+                    raise ValueError("对接卡券关系无效或无权操作")
+                dock_row = (await self.session.execute(
+                    select(DockRecord.id).where(
+                        DockRecord.id == dock_record_id,
+                        DockRecord.user_id == effective_user_id,
+                        DockRecord.card_id == card_id,
+                        DockRecord.level == expected_level,
+                        DockRecord.status == True,  # noqa: E712
+                        DockRecord.owner_disabled == False,  # noqa: E712
+                    )
+                )).first()
+                if not dock_row:
+                    raise ValueError("对接卡券关系无效或无权操作")
+            else:
+                raise ValueError("对接卡券关系无效或无权操作")
+
         # 先校验同来源同规格唯一（发货只认唯一匹配），校验不过直接拒绝，避免删旧关联后才报错
         await self._validate_unique_card_per_source(card_relations)
         # 先判断商品是否多规格：单规格商品禁止绑定多规格卡券
-        given_card_ids = [rel.get("card_id") for rel in (card_relations or []) if rel.get("card_id")]
         await self._validate_item_multi_spec_compatibility([item_id], given_card_ids)
 
-        # 删除旧关联
+        # 删除旧关联（限定归属目标用户，不删除其他用户在该商品下的关联）
         delete_result = await self.session.execute(
-            text("DELETE FROM xy_card_item_relations WHERE item_id = :item_id"),
-            {"item_id": item_id}
+            text("DELETE FROM xy_card_item_relations WHERE item_id = :item_id AND user_id = :user_id"),
+            {"item_id": item_id, "user_id": effective_user_id}
         )
         removed = delete_result.rowcount
 
         # 插入新关联（executemany 一次往返；允许同一 card_id 多条记录，
         # 通过 source+dock_record_id 区分）
         params = [
-            {"user_id": user_id, "card_id": rel.get("card_id"), "item_id": item_id,
+            {"user_id": effective_user_id, "card_id": rel.get("card_id"), "item_id": item_id,
              "source": rel.get("source", "own"),
              "dock_record_id": rel.get("dock_record_id") or 0}
             for rel in (card_relations or [])
@@ -523,7 +696,7 @@ class CardMatcher:
 
     async def batch_bind_cards_to_items(
         self,
-        user_id: int,
+        user_id: Optional[int],
         card_ids: List[int],
         item_ids: List[str],
     ) -> Dict[str, int]:
@@ -531,16 +704,49 @@ class CardMatcher:
         批量绑定卡券到商品（INSERT IGNORE 避免重复）
         
         Args:
-            user_id: 用户ID
+            user_id: 用户ID；None 表示管理员作用域（要求所有卡券与商品归属同一 owner）
             card_ids: 卡券ID列表
             item_ids: 商品ID列表
             
         Returns:
             {"success_count": 成功数量, "fail_count": 失败数量}
         """
+        clean_card_ids = list({c for c in (card_ids or []) if c})
+        clean_item_ids = list({i for i in (item_ids or []) if i})
+        if user_id is None:
+            # 管理员作用域：要求所有卡券归属同一 owner，再按该 owner 校验商品/写入
+            if not clean_card_ids:
+                raise ValueError("请至少选择一个卡券")
+            card_rows = (await self.session.execute(
+                select(Card.id, Card.user_id).where(Card.id.in_(clean_card_ids))
+            )).all()
+            card_owner_ids = {row[1] for row in card_rows}
+            if (
+                len(card_rows) != len(clean_card_ids)
+                or len(card_owner_ids) != 1
+                or None in card_owner_ids
+            ):
+                raise ValueError("存在无权操作的卡券")
+            effective_user_id = next(iter(card_owner_ids))
+        else:
+            effective_user_id = user_id
+            # 校验卡券归属：所有 card_ids 都必须属于当前用户
+            if clean_card_ids:
+                owned_rows = (await self.session.execute(
+                    select(Card.id).where(
+                        Card.id.in_(clean_card_ids),
+                        Card.user_id == effective_user_id,
+                    )
+                )).all()
+                owned_ids = {row[0] for row in owned_rows}
+                if any(cid not in owned_ids for cid in clean_card_ids):
+                    raise ValueError("存在无权操作的卡券")
+        # 校验商品归属：目录内商品必须属于目标用户；目录外孤儿 item_id 仅放行已有该用户历史关联的记录
+        await self._validate_catalog_items_for_owner(clean_item_ids, effective_user_id)
+
         # M×N 组合一次 executemany 提交（INSERT IGNORE 去重）；rowcount 为实际新增总数
         params = [
-            {"user_id": user_id, "card_id": card_id, "item_id": item_id}
+            {"user_id": effective_user_id, "card_id": card_id, "item_id": item_id}
             for card_id in card_ids
             for item_id in item_ids
             if item_id
@@ -565,16 +771,27 @@ class CardMatcher:
         await self.session.flush()
         return {"success_count": success_count, "fail_count": fail_count}
 
-    async def delete_relations_by_card_id(self, card_id: int) -> int:
+    async def delete_relations_by_card_id(
+        self,
+        card_id: int,
+        user_id: int | None = None,
+    ) -> int:
         """
         删除卡券的所有关联记录（级联删除）
         
         Args:
             card_id: 卡券ID
+            user_id: 用户ID；非 None 时要求卡券属于该用户
             
         Returns:
             删除的记录数
         """
+        if user_id is not None:
+            owned = (await self.session.execute(
+                select(Card.id).where(Card.id == card_id, Card.user_id == user_id)
+            )).first()
+            if not owned:
+                return 0
         result = await self.session.execute(
             text("DELETE FROM xy_card_item_relations WHERE card_id = :card_id"),
             {"card_id": card_id}
@@ -597,32 +814,60 @@ class CardMatcher:
         )
         return result.rowcount
 
-    async def delete_relation_by_card_and_item(self, card_id: int, item_id: str) -> bool:
+    async def delete_relation_by_card_and_item(
+        self,
+        card_id: int,
+        item_id: str,
+        user_id: int | None = None,
+    ) -> bool:
         """
         删除指定卡券与指定商品的关联记录
         
         Args:
             card_id: 卡券ID
             item_id: 商品ID
+            user_id: 用户ID；非 None 时校验商品归属并限定关联记录属于该用户
             
         Returns:
             是否成功删除
         """
-        result = await self.session.execute(
-            text("DELETE FROM xy_card_item_relations WHERE card_id = :card_id AND item_id = :item_id"),
-            {"card_id": card_id, "item_id": item_id}
-        )
+        if user_id is not None:
+            # 商品属于其他用户时直接拒绝
+            item_owner_rows = (await self.session.execute(
+                select(XYCatalogItem.owner_id).where(XYCatalogItem.item_id == item_id)
+            )).all()
+            if any(row[0] != user_id for row in item_owner_rows):
+                return False
+            # 卡券可能是供应商的自有卡，不能按 Card.user_id 校验；
+            # 关联表 user_id 对自有与对接关系均记录为当前用户，据此限定归属。
+            result = await self.session.execute(
+                text(
+                    "DELETE FROM xy_card_item_relations "
+                    "WHERE card_id = :card_id AND item_id = :item_id AND user_id = :user_id"
+                ),
+                {"card_id": card_id, "item_id": item_id, "user_id": user_id}
+            )
+        else:
+            result = await self.session.execute(
+                text("DELETE FROM xy_card_item_relations WHERE card_id = :card_id AND item_id = :item_id"),
+                {"card_id": card_id, "item_id": item_id}
+            )
         removed = result.rowcount
         if removed > 0:
             logger.info(f"删除卡券-商品关联: card_id={card_id}, item_id={item_id}")
         return removed > 0
 
-    async def batch_delete_relations_by_item_ids(self, item_ids: List[str]) -> int:
+    async def batch_delete_relations_by_item_ids(
+        self,
+        item_ids: List[str],
+        user_id: int | None = None,
+    ) -> int:
         """
         批量清空多个商品的所有卡券关联记录
         
         Args:
             item_ids: 商品ID列表
+            user_id: 用户ID；非 None 时只删除当前用户或其名下商品的相关关联
             
         Returns:
             删除的关联表记录总数
@@ -630,10 +875,21 @@ class CardMatcher:
         if not item_ids:
             return 0
         # 1. 删除关联表记录
-        del_stmt = text(
-            "DELETE FROM xy_card_item_relations WHERE item_id IN :item_ids"
-        ).bindparams(bindparam("item_ids", expanding=True))
-        result = await self.session.execute(del_stmt, {"item_ids": item_ids})
+        if user_id is not None:
+            del_stmt = text(
+                "DELETE FROM xy_card_item_relations "
+                "WHERE item_id IN :item_ids "
+                "AND (user_id = :user_id OR item_id IN ("
+                "SELECT item_id FROM xy_catalog_items WHERE owner_id = :user_id))"
+            ).bindparams(bindparam("item_ids", expanding=True))
+            result = await self.session.execute(
+                del_stmt, {"item_ids": item_ids, "user_id": user_id}
+            )
+        else:
+            del_stmt = text(
+                "DELETE FROM xy_card_item_relations WHERE item_id IN :item_ids"
+            ).bindparams(bindparam("item_ids", expanding=True))
+            result = await self.session.execute(del_stmt, {"item_ids": item_ids})
         removed = result.rowcount
 
         await self.session.flush()

@@ -20,12 +20,19 @@ import aiohttp
 from loguru import logger
 from PIL import Image
 
+from common.utils.net.safe_http import (
+    pinned_aiohttp_session,
+    read_aiohttp_limited,
+    resolve_public_target,
+)
+
 
 IMAGE_UPLOAD_URL = (
     "https://stream-upload.goofish.com/api/upload.api"
     "?floderId=0&appkey=fleamarket&_input_charset=utf-8"
 )
 MEDIA_TIMEOUT = aiohttp.ClientTimeout(total=90)
+IMAGE_DOWNLOAD_MAX_BYTES = 10 * 1024 * 1024
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"}
 BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -94,14 +101,25 @@ async def _download_image(url: str) -> tuple[bytes, str]:
     Raises:
         PublishMediaError: 下载失败或返回空内容，错误信息为中文，直接展示给用户。
     """
+    # 发布图片 URL 来自用户输入：解析并固定到公网 IP（防 SSRF / DNS 重绑定）
+    try:
+        target = await resolve_public_target(url, "图片地址")
+    except ValueError as exc:
+        raise PublishMediaError(f"远程图片地址不合法：{exc}") from exc
     last_status = 0
     for attempt in range(len(DOWNLOAD_RETRY_DELAYS) + 1):
-        async with aiohttp.ClientSession(
+        async with pinned_aiohttp_session(
+            target,
             timeout=MEDIA_TIMEOUT,
             cookie_jar=aiohttp.DummyCookieJar(),
         ) as session:
-            async with session.get(url, headers=IMAGE_DOWNLOAD_HEADERS) as response:
-                content = await response.read()
+            async with session.get(
+                url, headers=IMAGE_DOWNLOAD_HEADERS, allow_redirects=False
+            ) as response:
+                try:
+                    content = await read_aiohttp_limited(response, IMAGE_DOWNLOAD_MAX_BYTES)
+                except ValueError as exc:
+                    raise PublishMediaError(f"远程图片下载失败：{exc}") from exc
                 last_status = response.status
                 if response.status == 200 and content:
                     content_type = (response.headers.get("Content-Type") or "").split(";", 1)[0]

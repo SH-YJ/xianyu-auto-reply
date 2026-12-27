@@ -814,7 +814,13 @@ async def solve_captcha(request: SolveCaptchaRequest):
         # 防止 fresh_url 分支丢失新 _m_h5_tk。
         # 浏览器可能返回注入时的全量旧 Cookie，重取 Token 接口
         # 下发的是已知最新增量，同名字段必须以重取结果为准。
-        combined_cookies = dict(cookies)
+        # 合并前过滤空值字段：空值不下发删除语义（与 login_renew_task.py 的既有约定一致），
+        # 避免浏览器返回的空值字段把数据库中已有的字段误删。
+        combined_cookies = {
+            name: value
+            for name, value in dict(cookies).items()
+            if str(name or "").strip() and value
+        }
         combined_cookies.update(refetched_cookies)
         merged_cookies_str, cookie_saved, cookie_message = await _persist_cookie_updates(
             combined_cookies,
@@ -1227,11 +1233,18 @@ async def _resolve_internal_order_spec(request, card) -> tuple:
     """解析内部发货领团购券码的目标规格：订单表已记录规格优先，其次多规格卡配置"""
     osn = osv = None
     try:
-        from common.db.compat import db_manager
-        od = db_manager.get_order_by_id(request.order_no)
-        if od:
-            osn = (od.get('spec_name') or '').strip() or None
-            osv = (od.get('spec_value') or '').strip() or None
+        from common.db.session import async_session_maker
+        from common.models.xy_order import XYOrder
+        from sqlalchemy import select
+        async with async_session_maker() as session:
+            row = (await session.execute(
+                select(XYOrder.spec_name, XYOrder.spec_value).where(
+                    XYOrder.order_no == request.order_no
+                ).limit(1)
+            )).first()
+        if row:
+            osn = (row[0] or '').strip() or None
+            osv = (row[1] or '').strip() or None
     except Exception:
         pass
     if osn or osv:
@@ -1762,39 +1775,116 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                 "data": None,
             }
 
-        # ============ 多数量整单预检 ============
-        # 取不到订单所需 N 张就不确认发货、不发送任何卡券，避免买家付 N 份只收到一部分。
-        # 这里独立查一次卡券（正式流程后面还会再查），确保在任何平台副作用之前完成校验。
-        if not closed_order_card_only:
-            try:
-                pre_card = None
-                pre_card_source = 'own'
-                async with async_session_maker() as pre_session:
-                    pre_card = (
-                        await pre_session.execute(select(Card).where(Card.id == request.card_id))
-                    ).scalars().first()
-                    if pre_card:
-                        from common.models.card_item_relation import CardItemRelation
-                        pre_rel = (
-                            await pre_session.execute(
-                                select(CardItemRelation.source).where(
-                                    CardItemRelation.card_id == request.card_id,
-                                    CardItemRelation.item_id == request.item_id,
-                                )
-                            )
-                        ).first()
-                        if pre_rel:
-                            pre_card_source = pre_rel[0] or 'own'
+        # ============ 卡券查询与多数量整单预检 ============
+        # 团购锁码、多数量预检和后续发货都依赖卡券及对接关系，这里在任何平台副作用之前
+        # 统一查询一次，避免后续引用未定义变量以及重复查询。
+        from common.models.card_item_relation import CardItemRelation
+        async with async_session_maker() as pre_session:
+            card = (
+                await pre_session.execute(select(Card).where(Card.id == request.card_id))
+            ).scalars().first()
+            if not card:
+                logger.error(f"【内部API】未找到卡券: card_id={request.card_id}")
+                # 已知风险：此处早于平台确认发货，若平台实际已发货（ORDER_ALREADY_DELIVERY）
+                # 会返回 404 而非“已发货”成功态；本地订单状态已在前方校验过非 shipped/completed，
+                # 在不为卡券查询额外调用平台接口的前提下无法低成本区分，暂保留早退。
+                return {
+                    "success": False,
+                    "code": 404,
+                    "message": f"卡券 {request.card_id} 不存在",
+                    "data": None
+                }
+            pre_rel = (
+                await pre_session.execute(
+                    select(CardItemRelation.source, CardItemRelation.dock_record_id).where(
+                        CardItemRelation.card_id == request.card_id,
+                        CardItemRelation.item_id == request.item_id,
+                    )
+                )
+            ).first()
+        card_source = (pre_rel[0] or 'own') if pre_rel else 'own'
+        dock_record_id = pre_rel[1] if pre_rel else None
 
-                pre_quantity = max(1, int(request.quantity or 1))
-                if pre_quantity > 1:
-                    try:
-                        if not db_manager.get_item_multi_quantity_delivery_status(
-                            account_id, request.item_id
-                        ):
-                            pre_quantity = 1
-                    except Exception:
-                        pre_quantity = 1
+        # ============ 多数量发货支持 ============
+        # 订单数量：>=1，控制循环次数，N 张卡券逐一获取并发送（与 auto_delivery_handler
+        # multi_quantity_delivery 流程语义对齐）。任何卡券类型都先做基本校验再开始循环。
+        # 注意：团购锁码与多数量预检均依赖 quantity，必须在这些流程之前完成计算。
+        quantity = max(1, int(request.quantity or 1))
+
+        # card_only 多数量退化保护：订单已被关闭 + 仅补发卡券是商家"礼貌性安抚"语义，
+        # 多数量场景下 N 倍补发会让货主多承担 N-1 张卡密成本（特别是 data/api 实际卡密会扣库存/调 API）。
+        # card_only 流程下强制 quantity=1（业务上 card_only 就是补 1 张），调用方收到的 is_card_only=True
+        # 已经隐含了"就 1 张"语义，不再单独加退化标记字段。
+        if quantity > 1 and closed_order_card_only:
+            logger.warning(
+                f"【内部API】订单 {request.order_no} card_only 模式仅补发 1 张固定卡券，"
+                f"已退化为 1 张（quantity={quantity} -> 1）"
+            )
+            quantity = 1
+
+        # 商品级多数量发货开关：与 auto_delivery_handler 保持一致行为
+        # 商家在商品配置里关闭多数量发货时，即使订单 quantity>1 也强制按单数量处理。
+        # 这是商家主动配置的意愿（"宁可手动补发也不批量扣库存"），不写 fail_reason 打扰，
+        # 仅在响应里带 quantity_degraded_for_disabled_switch 标记让调用方观测。
+        quantity_degraded_for_disabled_switch = False
+        if quantity > 1:
+            try:
+                multi_quantity_enabled = db_manager.get_item_multi_quantity_delivery_status(account_id, request.item_id)
+            except Exception as switch_err:
+                # 开关查询异常时按"未启用"处理（保守策略）
+                logger.warning(f"【内部API】查询商品多数量发货开关异常，按未启用处理: {switch_err}")
+                multi_quantity_enabled = False
+            if not multi_quantity_enabled:
+                logger.info(
+                    f"【内部API】订单 {request.order_no} 商品 {request.item_id} 未开启多数量发货开关，"
+                    f"按单数量处理（quantity={quantity} -> 1）"
+                )
+                quantity = 1
+                quantity_degraded_for_disabled_switch = True
+
+        # 对接卡券（dock_l1/dock_l2）多数量发货安全门：强制退化为 1 张
+        # 原因：底层 _create_agent_order + settlement_service 是按"1 笔订单 1 笔代理订单"的语义实现，
+        # 循环 N 次调用会触发以下已知金额 bug：
+        #   1. 手续费按"卡密"重复扣 N 次（应按订单只扣 1 次）—— 资损货主
+        #   2. _validate_dock_delivery 余额校验只算单张，循环到 2~N 张可能扣款失败但卡密已发出
+        #   3. agent_order.sale_price 每笔都记订单总价 → 后台聚合销售额虚增 (N-1)/N 倍
+        #   4. agent_order.profit 每笔都记 (总价 - 单价) → 利润字段失真
+        # 短期防御：对接卡券的多数量订单退化为 1 张，并在响应里带 quantity_degraded_for_dock_card 标记，
+        # 由调用方提示商家手动拆单或改用自有卡券；待财务结算逻辑改造后再放开。
+        quantity_degraded_for_dock = False
+        quantity_degraded_for_fixed_content = False
+        # 多数量整单拒绝原因：必须在任何平台确认发货/免拼调用之前返回，
+        # 避免平台已确认发货但未发卡。
+        early_quantity_reject_reason: str | None = None
+        if quantity > 1 and card_source in ('dock_l1', 'dock_l2'):
+            early_quantity_reject_reason = (
+                f"对接卡券不支持多数量发货（订单需 {quantity} 张），本次未发货，"
+                f"请手动发货或改用自有卡券"
+            )
+            logger.warning(f"【内部API】订单 {request.order_no} {early_quantity_reject_reason}")
+
+        # text/image 固定内容卡券多数量发货安全门：强制退化为 1 张
+        # 原因：text 类型每次返回相同 card.text_content，image 类型每次返回相同 card.image_url，
+        # 循环 N 次只是把同一段话/同一张图重复发 N 次，业务上无意义且会打扰买家。
+        # 商家若需要多数量真正发不同卡密，应改用 data（批量数据）或 api（接口拉取）类型卡券。
+        if early_quantity_reject_reason is None and quantity > 1 and card.type in ('text', 'image'):
+            label = '固定文字' if card.type == 'text' else '固定图片'
+            early_quantity_reject_reason = (
+                f"{label}卡券无法按数量发送不同内容（订单需 {quantity} 张），"
+                f"本次未发货，请改用批量数据/API 卡券或手动发货"
+            )
+            logger.warning(f"【内部API】订单 {request.order_no} {early_quantity_reject_reason}")
+
+        if quantity > 1 and not early_quantity_reject_reason:
+            logger.info(f"【内部API】订单 {request.order_no} 多数量发货: quantity={quantity}, card_type={card.type}")
+
+        # 取不到订单所需 N 张就不确认发货、不发送任何卡券，避免买家付 N 份只收到一部分。
+        if not closed_order_card_only and not early_quantity_reject_reason:
+            try:
+                pre_card = card
+                pre_card_source = card_source
+                # quantity 已在上方统一完成 card_only/商品开关/卡券类型退化计算，预检直接沿用。
+                pre_quantity = quantity
 
                 if pre_card and pre_quantity > 1:
                     pre_reason = await xianyu_live.auto_delivery_handler.check_multi_quantity_feasible(
@@ -1820,6 +1910,18 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                 logger.warning(f"【内部API】多数量发货预检异常，按原流程继续: {pre_err}")
 
         gb_batch_contents: list[str] = []
+        # 多数量整单拒绝守卫：在任何平台副作用（团购锁码/确认发货/免拼）之前返回
+        if early_quantity_reject_reason:
+            await _fail_delivery_and_notify(
+                xianyu_live, request, early_quantity_reject_reason, pre_check
+            )
+            return {
+                "success": False,
+                "code": 400,
+                "message": early_quantity_reject_reason,
+                "data": None,
+            }
+
         # 团购券码：循环开始前按「卡配置的卡池 + 订单规格强一致」一次性原子锁齐 N 张，
         # 锁不齐直接失败（claim_pool_codes 内部已回滚不占用），绝不逐张循环领一半退一半。
         if card.type == 'group_buy':
@@ -2002,37 +2104,6 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                 }
             }
         
-        # 获取卡券信息及对接关系
-        card_source = 'own'
-        dock_record_id = None
-        async with async_session_maker() as session:
-            stmt = select(Card).where(Card.id == request.card_id)
-            result = await session.execute(stmt)
-            card = result.scalars().first()
-            
-            if not card:
-                logger.error(f"【内部API】未找到卡券: card_id={request.card_id}")
-                if gb_batch_contents:
-                    await xianyu_live.auto_delivery_handler.release_group_buy_codes_in_contents(gb_batch_contents)
-                return {
-                    "success": False,
-                    "code": 404,
-                    "message": f"卡券 {request.card_id} 不存在",
-                    "data": None
-                }
-            
-            # 查询卡券的对接关系（card_source 和 dock_record_id）
-            from common.models.card_item_relation import CardItemRelation
-            rel_stmt = select(CardItemRelation.source, CardItemRelation.dock_record_id).where(
-                CardItemRelation.card_id == request.card_id,
-                CardItemRelation.item_id == request.item_id,
-            )
-            rel_result = await session.execute(rel_stmt)
-            rel_row = rel_result.first()
-            if rel_row:
-                card_source = rel_row[0] or 'own'
-                dock_record_id = rel_row[1]
-        
         # card_only 模式（禁止发货 + 主动关闭订单 + 仅发卡券）下，对接卡券会让货主双重亏损：
         #   - 闲鱼订单被关闭 → 买家拿到全额退款
         #   - 但 _create_agent_order 仍会扣货主对接账户余额并分润给上下级代理
@@ -2051,6 +2122,8 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                 f"【内部API】card_only 模式 + 对接卡券：跳过卡券发送（订单已被关闭，避免货主财务损失），"
                 f"order_no={request.order_no}, card_source={card_source}"
             )
+            if gb_batch_contents:
+                await xianyu_live.auto_delivery_handler.release_group_buy_codes_in_contents(gb_batch_contents)
             return {
                 "success": True,
                 "code": 200,
@@ -2106,79 +2179,6 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                     "data": None
                 }
         
-        # ============ 多数量发货支持 ============
-        # 订单数量：>=1，控制循环次数，N 张卡券逐一获取并发送（与 auto_delivery_handler
-        # multi_quantity_delivery 流程语义对齐）。任何卡券类型都先做基本校验再开始循环。
-        quantity = max(1, int(request.quantity or 1))
-
-        # card_only 多数量退化保护：订单已被关闭 + 仅补发卡券是商家"礼貌性安抚"语义，
-        # 多数量场景下 N 倍补发会让货主多承担 N-1 张卡密成本（特别是 data/api 实际卡密会扣库存/调 API）。
-        # card_only 流程下强制 quantity=1（业务上 card_only 就是补 1 张），调用方收到的 is_card_only=True
-        # 已经隐含了"就 1 张"语义，不再单独加退化标记字段。
-        if quantity > 1 and closed_order_card_only:
-            logger.warning(
-                f"【内部API】订单 {request.order_no} card_only 模式仅补发 1 张固定卡券，"
-                f"已退化为 1 张（quantity={quantity} -> 1）"
-            )
-            quantity = 1
-
-        # 商品级多数量发货开关：与 auto_delivery_handler 保持一致行为
-        # 商家在商品配置里关闭多数量发货时，即使订单 quantity>1 也强制按单数量处理。
-        # 这是商家主动配置的意愿（"宁可手动补发也不批量扣库存"），不写 fail_reason 打扰，
-        # 仅在响应里带 quantity_degraded_for_disabled_switch 标记让调用方观测。
-        quantity_degraded_for_disabled_switch = False
-        if quantity > 1:
-            try:
-                multi_quantity_enabled = db_manager.get_item_multi_quantity_delivery_status(account_id, request.item_id)
-            except Exception as switch_err:
-                # 开关查询异常时按"未启用"处理（保守策略）
-                logger.warning(f"【内部API】查询商品多数量发货开关异常，按未启用处理: {switch_err}")
-                multi_quantity_enabled = False
-            if not multi_quantity_enabled:
-                logger.info(
-                    f"【内部API】订单 {request.order_no} 商品 {request.item_id} 未开启多数量发货开关，"
-                    f"按单数量处理（quantity={quantity} -> 1）"
-                )
-                quantity = 1
-                quantity_degraded_for_disabled_switch = True
-
-        # 对接卡券（dock_l1/dock_l2）多数量发货安全门：强制退化为 1 张
-        # 原因：底层 _create_agent_order + settlement_service 是按"1 笔订单 1 笔代理订单"的语义实现，
-        # 循环 N 次调用会触发以下已知金额 bug：
-        #   1. 手续费按"卡密"重复扣 N 次（应按订单只扣 1 次）—— 资损货主
-        #   2. _validate_dock_delivery 余额校验只算单张，循环到 2~N 张可能扣款失败但卡密已发出
-        #   3. agent_order.sale_price 每笔都记订单总价 → 后台聚合销售额虚增 (N-1)/N 倍
-        #   4. agent_order.profit 每笔都记 (总价 - 单价) → 利润字段失真
-        # 短期防御：对接卡券的多数量订单退化为 1 张，并在响应里带 quantity_degraded_for_dock_card 标记，
-        # 由调用方提示商家手动拆单或改用自有卡券；待财务结算逻辑改造后再放开。
-        quantity_degraded_for_dock = False
-        if quantity > 1 and card_source in ('dock_l1', 'dock_l2'):
-            fail_reason = (
-                f"对接卡券不支持多数量发货（订单需 {quantity} 张），本次未发货，"
-                f"请手动发货或改用自有卡券"
-            )
-            logger.warning(f"【内部API】订单 {request.order_no} {fail_reason}")
-            await _fail_delivery_and_notify(xianyu_live, request, fail_reason, pre_check)
-            return {"success": False, "code": 400, "message": fail_reason, "data": None}
-
-        # text/image 固定内容卡券多数量发货安全门：强制退化为 1 张
-        # 原因：text 类型每次返回相同 card.text_content，image 类型每次返回相同 card.image_url，
-        # 循环 N 次只是把同一段话/同一张图重复发 N 次，业务上无意义且会打扰买家。
-        # 商家若需要多数量真正发不同卡密，应改用 data（批量数据）或 api（接口拉取）类型卡券。
-        quantity_degraded_for_fixed_content = False
-        if quantity > 1 and card.type in ('text', 'image'):
-            label = '固定文字' if card.type == 'text' else '固定图片'
-            fail_reason = (
-                f"{label}卡券无法按数量发送不同内容（订单需 {quantity} 张），"
-                f"本次未发货，请改用批量数据/API 卡券或手动发货"
-            )
-            logger.warning(f"【内部API】订单 {request.order_no} {fail_reason}")
-            await _fail_delivery_and_notify(xianyu_live, request, fail_reason, pre_check)
-            return {"success": False, "code": 400, "message": fail_reason, "data": None}
-
-        if quantity > 1:
-            logger.info(f"【内部API】订单 {request.order_no} 多数量发货: quantity={quantity}, card_type={card.type}")
-
         # 不支持的卡券类型直接拒绝
         if card.type not in ('text', 'data', 'image', 'api', 'group_buy'):
             logger.error(f"【内部API】不支持的卡券类型: {card.type}")
@@ -2318,13 +2318,15 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                         f"【内部API】发送图片消息 第 {idx}/{quantity}: {content}"
                         if quantity > 1 else f"【内部API】发送图片消息: {content}"
                     )
-                    await xianyu_live.send_image_msg(
+                    img_result = await xianyu_live.send_image_msg(
                         ws,
                         request.chat_id,
                         request.buyer_id,
                         content,
                         request.card_id
                     )
+                    if not (isinstance(img_result, dict) and img_result.get("success", False)):
+                        raise RuntimeError("发送图片消息失败")
                     final_contents.append(f"[图片]{content}")
                     send_ok = True
                 elif card.type == 'group_buy':
@@ -2341,17 +2343,26 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                         f"【内部API】发送团购券码 第 {idx}/{quantity}: {gb_code_text}"
                         if quantity > 1 else f"【内部API】发送团购券码: {gb_code_text}"
                     )
-                    await xianyu_live.send_image_msg(
+                    img_result = await xianyu_live.send_image_msg(
                         ws,
                         request.chat_id,
                         request.buyer_id,
                         gb_image_url,
                         request.card_id
                     )
+                    if not (isinstance(img_result, dict) and img_result.get("success", False)):
+                        raise RuntimeError("发送图片消息失败")
                     if gb_code_id is not None:
-                        await xianyu_live.auto_delivery_handler._bind_group_buy_code_to_order(
-                            gb_code_id, gb_image_url, request.order_no, request.buyer_id
-                        )
+                        try:
+                            await xianyu_live.auto_delivery_handler._bind_group_buy_code_to_order(
+                                gb_code_id, gb_image_url, request.order_no, request.buyer_id
+                            )
+                        except Exception as bind_err:
+                            # 发图已成功，绑定失败只记录日志，不退回券码也不阻断发货，避免重复发码
+                            logger.error(
+                                f"【内部API】团购券码绑定订单失败（不退回券码）: "
+                                f"order_no={request.order_no}, gb_code_id={gb_code_id}, err={bind_err}"
+                            )
                     final_contents.append(f"团购券码：{gb_code_text}（二维码已发送）")
                     send_ok = True
                 else:
@@ -2364,13 +2375,15 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
                         f"【内部API】发送文本消息 第 {idx}/{quantity}: {rendered[:50]}..."
                         if quantity > 1 else f"【内部API】发送文本消息: {rendered[:50]}..."
                     )
-                    await xianyu_live.auto_delivery_handler._send_text_with_separator(
+                    text_ok = await xianyu_live.auto_delivery_handler._send_text_with_separator(
                         ws,
                         request.chat_id,
                         request.buyer_id,
                         rendered,
                         send_results=send_results
                     )
+                    if not text_ok:
+                        raise RuntimeError("发送文本消息失败")
                     final_contents.append(rendered)
                     send_ok = True
             except Exception as send_err:
@@ -2783,57 +2796,76 @@ async def _deliver_order_impl(request: DeliverOrderRequest):
 
 
 
+# 手动 Token 刷新后台任务表：account_id -> asyncio.Task
+_token_refresh_tasks: dict[str, asyncio.Task] = {}
+
+
 @router.post("/accounts/{account_id}/refresh-token")
 async def refresh_token(account_id: str):
     """
     刷新账号Token
-    
+
+    提交后台任务后立即返回，避免 HTTP 调用因验证码/滑块等流程超时；
+    同一账号已有刷新任务进行中时直接返回进行中状态。
+
     Args:
         account_id: 账号ID
-        
+
     Returns:
-        刷新结果
+        刷新任务提交结果
     """
     from loguru import logger
     from app.services.xianyu.xianyu_async import XianyuAsync
-    
+
     logger.info(f"【内部API】收到Token刷新请求: account_id={account_id}")
-    
+
     # 获取 XianyuAsync 实例
     instance = XianyuAsync.get_instance(account_id)
-    
+
     if not instance:
         raise HTTPException(
             status_code=404,
             detail=f"账号 {account_id} 未启动或不存在"
         )
-    
-    # 触发 Token 刷新
-    try:
-        if instance.token_manager:
-            # 使用 token_manager 触发刷新
-            await instance.token_manager.trigger_refresh()
-            logger.info(f"【内部API】Token刷新请求已提交: account_id={account_id}")
-            
-            return {
-                "success": True,
-                "code": 200,
-                "message": "Token刷新请求已提交",
-                "data": {
-                    "account_id": account_id
-                }
-            }
-        else:
-            raise HTTPException(
-                status_code=500,
-                detail="Token管理器未初始化"
-            )
-    except Exception as e:
-        logger.error(f"【内部API】Token刷新失败: {e}")
-        raise HTTPException(
-            status_code=500,
-            detail=f"Token刷新失败: {str(e)}"
-        )
+
+    existing_task = _token_refresh_tasks.get(account_id)
+    if existing_task is not None and not existing_task.done():
+        logger.info(f"【内部API】Token刷新任务进行中，忽略重复请求: account_id={account_id}")
+        return {
+            "success": True,
+            "code": 200,
+            "message": "Token刷新正在进行中",
+            "data": {
+                "account_id": account_id,
+                "status": "in_progress",
+            },
+        }
+
+    async def _run_refresh() -> None:
+        try:
+            new_token = await instance.refresh_token()
+            if new_token:
+                logger.info(f"【内部API】Token刷新成功: account_id={account_id}")
+            else:
+                logger.warning(f"【内部API】Token刷新未获取到新Token: account_id={account_id}")
+        except Exception as e:
+            logger.error(f"【内部API】Token刷新任务失败: account_id={account_id}, {e}")
+        finally:
+            if _token_refresh_tasks.get(account_id) is asyncio.current_task():
+                _token_refresh_tasks.pop(account_id, None)
+
+    task = asyncio.create_task(_run_refresh())
+    _token_refresh_tasks[account_id] = task
+    logger.info(f"【内部API】Token刷新任务已提交: account_id={account_id}")
+    return {
+        "success": True,
+        "code": 200,
+        "message": "Token刷新任务已提交",
+        "data": {
+            "account_id": account_id,
+            "status": "submitted",
+        },
+    }
 
 
 class PasswordLoginRefreshRequest(BaseModel):
@@ -3022,8 +3054,9 @@ async def _standalone_password_login(account_id: str, trigger_reason: str) -> di
                         f"{len(renew_result.updated_cookie_names)} 个字段"
                     )
 
-                # 记录续期后的全量cookies（不管成功失败都打印）
-                logger.info(f"【{account_id}】[续期后全量Cookies] {renew_result.new_cookies_str or cookies_str}")
+                # 记录续期后的全量cookies（不管成功失败都打印，只打印长度，内容脱敏）
+                renewed_cookies = renew_result.new_cookies_str or cookies_str
+                logger.info(f"【{account_id}】[续期后全量Cookies] 长度={len(renewed_cookies)}（内容已脱敏）")
 
                 if renew_result.success:
                     renew_method_desc = "接口续期" if renew_result.renew_method == "api" else "浏览器续期"

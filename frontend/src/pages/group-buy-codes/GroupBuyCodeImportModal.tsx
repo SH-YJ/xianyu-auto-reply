@@ -10,7 +10,7 @@ import { Form } from '@/components/common/form/Form'
  * 同一商品下重复的券码会自动跳过。
  * 传入 preset 时为快速导入：账号、商品、规格锁定为券码页「按商品汇总」里点的那一行。
  */
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Loader2, Search, X } from 'lucide-react'
 import { getItems } from '@/api/items/items'
 import {
@@ -77,6 +77,11 @@ export function GroupBuyCodeImportModal({
   const [platform, setPlatform] = useState(preset?.platform || '')
   const [codes, setCodes] = useState('')
   const [submitting, setSubmitting] = useState(false)
+  // 请求序号与当前账号引用：切换账号/商品后丢弃过期响应
+  const itemsRequestSeqRef = useRef(0)
+  const availableCodesRequestSeqRef = useRef(0)
+  const accountIdRef = useRef(accountId)
+  accountIdRef.current = accountId
 
   const accountOptions = [
 ...accounts.map((account) => ({
@@ -88,12 +93,17 @@ export function GroupBuyCodeImportModal({
 
   const handleAccountChange = (value: string) => {
     setAccountId(value)
+    accountIdRef.current = value
     setSelectedItem(null)
     setAllItems([])
     setItemKeyword('')
     setSpecValue('')
     setAvailableCount(null)
+    // 作废上一账号在途的商品/待用券码数请求
+    availableCodesRequestSeqRef.current += 1
+    setItemLoading(false)
     if (value) void loadItems(value)
+    else itemsRequestSeqRef.current += 1
   }
 
   const handleSelectItem = (item: Item) => {
@@ -101,22 +111,34 @@ export function GroupBuyCodeImportModal({
     setSpecValue('')
     setAvailableCount(null)
     if (!accountId) return
-    getAvailableGroupBuyCodes(accountId, item.item_id)
-      .then((list) => setAvailableCount(list.length))
-      .catch(() => setAvailableCount(null))
+    const seq = ++availableCodesRequestSeqRef.current
+    const requestAccountId = accountId
+    getAvailableGroupBuyCodes(requestAccountId, item.item_id)
+      .then((list) => {
+        // 过期响应（已切换账号/商品或已取消选择）：不覆盖当前待用数量
+        if (seq !== availableCodesRequestSeqRef.current || accountIdRef.current !== requestAccountId) return
+        setAvailableCount(list.length)
+      })
+      .catch(() => {
+        if (seq !== availableCodesRequestSeqRef.current || accountIdRef.current !== requestAccountId) return
+        setAvailableCount(null)
+      })
   }
 
   // 一次性载入所选账号的商品，供搜索框在前端过滤（避免每次搜索都请求后端）
   const loadItems = async (loadAccountId: string) => {
+    const seq = ++itemsRequestSeqRef.current
     try {
       setItemLoading(true)
       const res = await getItems(loadAccountId)
+      if (seq !== itemsRequestSeqRef.current || accountIdRef.current !== loadAccountId) return
       setAllItems(res.data || [])
     } catch {
+      if (seq !== itemsRequestSeqRef.current || accountIdRef.current !== loadAccountId) return
       addToast({ type: 'error', message: '加载商品失败' })
       setAllItems([])
     } finally {
-      setItemLoading(false)
+      if (seq === itemsRequestSeqRef.current) setItemLoading(false)
     }
   }
 
@@ -252,7 +274,11 @@ export function GroupBuyCodeImportModal({
                   )}
                 </div>
                 <Button type="ghost"
-                  onClick={() => { setSelectedItem(null); setAvailableCount(null) }}
+                  onClick={() => {
+                    availableCodesRequestSeqRef.current += 1
+                    setSelectedItem(null)
+                    setAvailableCount(null)
+                  }}
                   className="ml-2 !p-1 text-blue-500 hover:bg-blue-100 rounded"
                   title="取消选择"
           >
@@ -342,8 +368,8 @@ export function GroupBuyCodeImportModal({
           autoFocus={!!preset}
           rows={8}
           placeholder={platform === 'dy'
-            ? '券码与二维码内容不同时，一行一组（Tab 或空格分隔，也可直接从表格复制两列）：\n882736451029  https://v.douyin.com/xxxx/?code=882736451029&sign=abc\n882736451030  https://v.douyin.com/xxxx/?code=882736451030&sign=def'
-            : 'GB-XXXX-XXXX-0001\nGB-XXXX-XXXX-0002\nGB-XXXX-XXXX-0003'}
+            ? '券码与二维码内容不同时，一行一组（Tab 或空格分隔，也可直接从表格复制两列）：\n882736451029  https://v.douyin.com/xxxxxxxx\n882736451030  https://v.douyin.com/xxxxxxx'
+            : 'XXXX-XXXX-XXXX-0001\nXXXX-XXXX-XXXX-0002\nXXXX-XXXX-XXXX-0003'}
           className="font-mono text-sm resize-y"
         />
         {platform === 'dy' ? (

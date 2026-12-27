@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -53,6 +54,11 @@ async def lifespan(app: FastAPI):
     logger.info(f"服务端口: {settings.service_port}")
     logger.info(f"环境: {settings.environment}")
     logger.info("=" * 60)
+
+    # JWT 密钥前置校验：未配置、为弱/占位值或长度不足时直接抛错，阻止服务启动
+    # （空或弱密钥签发的令牌可被任何人伪造）
+    from app.core.security import ensure_jwt_secret_configured
+    ensure_jwt_secret_configured()
 
     # 检查数据库连接
     db_ok = await check_database_connection()
@@ -127,7 +133,8 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.cors_origins,
-    allow_credentials=True,
+    # 通配来源不允许携带凭证（与 backend-web 一致）；显式域名时仍兼容凭证
+    allow_credentials="*" not in settings.cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -136,11 +143,22 @@ app.add_middleware(
 # 全局异常处理
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
-    """全局异常处理"""
-    logger.error(f"未处理的异常: {exc}", exc_info=True)
+    """全局异常处理：异常原文只写入日志，不返回给客户端"""
+    # 不透明的错误标识：随响应返回给客户端，并与完整异常一起写入日志，便于关联排查
+    error_id = secrets.token_hex(4)
+    # 动态值通过占位符传入：str(exc) 中若含有 '{xxx}'，用 f-string 拼接会被 loguru
+    # 当作格式化占位符并抛 KeyError，掩盖原始错误
+    logger.opt(exception=exc).error(
+        "未处理的异常 [错误标识={}]: {}: {}\n请求路径: {}\n请求方法: {}",
+        error_id,
+        type(exc).__name__,
+        str(exc),
+        request.url.path,
+        request.method,
+    )
     return JSONResponse(
         status_code=200,
-        content={"success": False, "message": f"服务器内部错误: {str(exc)}"},
+        content={"success": False, "message": f"服务器内部错误，请稍后重试（错误标识: {error_id}）"},
     )
 
 

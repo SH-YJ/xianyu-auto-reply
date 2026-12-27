@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
@@ -16,6 +17,15 @@ from urllib.parse import urlparse
 
 import aiohttp
 from loguru import logger
+
+from common.utils.net.safe_http import (
+    TEXT_RESPONSE_MAX_BYTES,
+    UnsafeRedirectError,
+    ensure_not_redirected,
+    pinned_aiohttp_session,
+    read_aiohttp_limited,
+    resolve_public_target,
+)
 
 # 协议登录远程接口配置的系统设置键，与前端保持一致
 PASSWORD_LOGIN_REMOTE_URL_SETTING_KEY = "password_login.remote_url"
@@ -77,6 +87,19 @@ def _is_secret_key_invalid_message(message: str) -> bool:
     return any(hint in normalized for hint in SECRET_KEY_INVALID_HINTS)
 
 
+async def _read_remote_json(response: aiohttp.ClientResponse, clean_url: str) -> Optional[Any]:
+    """读取远程接口的 JSON 响应体（限制读取上限）；非 JSON 内容返回 None。
+
+    收到 301/302/303/307/308 时抛出 UnsafeRedirectError：出于安全考虑不跟随重定向。
+    """
+    ensure_not_redirected(response.status, response.headers, "远程URL", request_url=clean_url)
+    try:
+        raw_body = await read_aiohttp_limited(response, TEXT_RESPONSE_MAX_BYTES)
+        return json.loads(raw_body.decode(response.get_encoding()))
+    except (json.JSONDecodeError, UnicodeDecodeError, LookupError):
+        return None
+
+
 async def test_remote_password_login_interface(
     url: str,
     secret_key: str,
@@ -106,20 +129,36 @@ async def test_remote_password_login_interface(
 
     payload: dict[str, Any] = {"type": REMOTE_X5SEC_TYPE, "data": {"url": ""}}
     started_at = time.time()
+    clean_url = str(url).strip()
     try:
-        async with aiohttp.ClientSession() as session:
+        target = await resolve_public_target(clean_url, "远程URL")
+    except ValueError as exc:
+        return RemotePasswordLoginTestResult(
+            success=False,
+            message=str(exc),
+            status_code=0,
+            duration_seconds=time.time() - started_at,
+        )
+    try:
+        async with pinned_aiohttp_session(
+            target, timeout=aiohttp.ClientTimeout(total=timeout_seconds)
+        ) as session:
             async with session.post(
-                str(url).strip(),
+                clean_url,
                 json=payload,
                 headers={"X-API-Key": str(secret_key).strip()},
-                timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+                allow_redirects=False,
             ) as response:
                 status_code = response.status
-                try:
-                    response_json = await response.json(content_type=None)
-                except Exception:
-                    response_json = None
+                response_json = await _read_remote_json(response, clean_url)
                 duration_seconds = time.time() - started_at
+    except UnsafeRedirectError as exc:
+        return RemotePasswordLoginTestResult(
+            success=False,
+            message=str(exc),
+            status_code=exc.status_code,
+            duration_seconds=time.time() - started_at,
+        )
     except Exception as exc:
         return RemotePasswordLoginTestResult(
             success=False,
@@ -202,19 +241,26 @@ async def solve_remote_x5sec_login(
         "type": REMOTE_X5SEC_TYPE,
         "data": {"url": str(punish_url).strip()},
     }
+    clean_url = str(url).strip()
     try:
-        async with aiohttp.ClientSession() as session:
+        target = await resolve_public_target(clean_url, "远程URL")
+    except ValueError as exc:
+        return "fail", None, str(exc)
+    try:
+        async with pinned_aiohttp_session(
+            target, timeout=aiohttp.ClientTimeout(total=timeout_seconds)
+        ) as session:
             async with session.post(
-                str(url).strip(),
+                clean_url,
                 json=payload,
                 headers={"X-API-Key": str(secret_key).strip()},
-                timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+                allow_redirects=False,
             ) as response:
                 status_code = response.status
-                try:
-                    data = await response.json(content_type=None)
-                except Exception:
-                    data = None
+                data = await _read_remote_json(response, clean_url)
+    except UnsafeRedirectError as exc:
+        logger.warning(f"【{account_id}】协议登录远程过滑块(x5sec_ali)接口返回重定向: {exc}")
+        return "fail", None, str(exc)
     except Exception as exc:
         logger.warning(
             f"【{account_id}】协议登录远程过滑块(x5sec_ali)调用失败: "

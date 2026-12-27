@@ -19,6 +19,9 @@
 from __future__ import annotations
 
 
+import asyncio
+
+
 
 from datetime import datetime, timedelta
 
@@ -33,6 +36,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 
 from app.core import security
+
+
+from app.modules.auth.services.auth import clear_login_lock
+
+from common.utils.crypto.security import validate_password_strength
 
 from common.models.system_setting import SystemSetting
 
@@ -124,6 +132,14 @@ class UserService:
 
     async def create_admin_user(self, payload: AdminUserCreate) -> User:
 
+        password_error = validate_password_strength(
+            payload.password,
+            username=payload.username,
+            email=payload.email,
+        )
+        if password_error:
+            raise ValueError(password_error)
+
         user = User(
 
             username=payload.username,
@@ -132,7 +148,7 @@ class UserService:
 
             phone=payload.phone,
 
-            password_hash=security.get_password_hash(payload.password),
+            password_hash=await asyncio.to_thread(security.get_password_hash, payload.password),
 
             status=payload.status,
 
@@ -202,6 +218,14 @@ class UserService:
 
     async def create(self, payload: UserCreate) -> User:
 
+        password_error = validate_password_strength(
+            payload.password,
+            username=payload.username,
+            email=payload.email,
+        )
+        if password_error:
+            raise ValueError(password_error)
+
         # 注册时按系统设置的默认天数计算到期日（未配置则为 None，表示永不过期）
 
         expire_at = await self._calc_register_expire_at()
@@ -214,7 +238,7 @@ class UserService:
 
             phone=payload.phone,
 
-            password_hash=security.get_password_hash(payload.password),
+            password_hash=await asyncio.to_thread(security.get_password_hash, payload.password),
 
             status=UserStatus.ACTIVE,
 
@@ -256,13 +280,41 @@ class UserService:
 
         password = data.pop("password", None)
 
+        if password:
+
+            password_error = validate_password_strength(
+                password,
+                username=str(data.get("username") or user.username or ""),
+                email=str(data.get("email") or user.email or ""),
+            )
+
+            if password_error:
+                raise ValueError(password_error)
+
+        previous_status = user.status
+
         for field, value in data.items():
 
             setattr(user, field, value)
 
         if password:
 
-            user.password_hash = security.get_password_hash(password)
+            # CPU 密集的哈希计算放到线程池，避免阻塞事件循环
+            user.password_hash = await asyncio.to_thread(security.get_password_hash, password)
+
+            # 管理员重置密码后清除登录锁定状态与失败计数
+            clear_login_lock(user)
+
+        # 管理员改密或变更用户状态后，旧令牌立即失效
+        status_changed = "status" in data and data.get("status") != previous_status
+
+        # 管理员将用户状态改回 ACTIVE（重新启用）时，同步清除登录锁定状态与失败计数
+        if status_changed and user.status == UserStatus.ACTIVE:
+            clear_login_lock(user)
+
+        if password or status_changed:
+
+            user.token_version = int(user.token_version or 0) + 1
 
         await self.session.flush()
 

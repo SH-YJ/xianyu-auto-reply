@@ -50,7 +50,7 @@ class WebSocketServiceClient:
                 data["cookie_value"] = cookie_value
             if user_id:
                 data["user_id"] = user_id
-            response = await self.http_client.post(url, json=data if data else {})
+            response = await self.http_client.post(url, json=data if data else {}, max_retries=1)
             return response
         except Exception as e:
             logger.error(f"启动账号任务失败: {account_id}, 错误: {e}")
@@ -67,7 +67,7 @@ class WebSocketServiceClient:
         """
         url = f"{self.base_url}/internal/accounts/{account_id}/stop"
         try:
-            response = await self.http_client.post(url)
+            response = await self.http_client.post(url, max_retries=1)
             return response
         except Exception as e:
             logger.error(f"停止账号任务失败: {account_id}, 错误: {e}")
@@ -84,7 +84,7 @@ class WebSocketServiceClient:
         """
         url = f"{self.base_url}/internal/accounts/{account_id}/restart"
         try:
-            response = await self.http_client.post(url, json={})
+            response = await self.http_client.post(url, json={}, max_retries=1)
             return response
         except Exception as e:
             logger.error(f"重启账号任务失败: {account_id}, 错误: {e}")
@@ -137,7 +137,7 @@ class WebSocketServiceClient:
                 "message": content,
                 "to_user_id": to_user_id,
                 "wait_result": wait_result,
-            })
+            }, max_retries=1)
             return response
         except Exception as e:
             logger.error(f"发送消息失败: {account_id}, 错误: {e}")
@@ -222,7 +222,7 @@ class WebSocketServiceClient:
                 "is_bargain": is_bargain,
                 "delivery_method": delivery_method,
                 "quantity": int(quantity) if quantity and quantity > 0 else 1,
-            })
+            }, max_retries=1)
             return response
         except Exception as e:
             logger.error(f"订单发货失败: {order_no}, 错误: {e}")
@@ -237,7 +237,7 @@ class WebSocketServiceClient:
         """
         url = f"{self.base_url}/internal/orders/agree-pickup-deliver"
         try:
-            return await self.http_client.post(url, json={"order_no": order_no})
+            return await self.http_client.post(url, json={"order_no": order_no}, max_retries=1)
         except Exception as e:
             logger.error(f"同意后发货失败: {order_no}, 错误: {e}")
             return {"success": False, "message": f"同意后发货失败: {str(e)}"}
@@ -264,7 +264,7 @@ class WebSocketServiceClient:
                 "is_bargain": is_bargain,
                 "delivery_method": delivery_method,
                 "delivery_content": delivery_content,
-            })
+            }, max_retries=1)
         except Exception as e:
             logger.error(f"无物流发货失败: {order_no}, 错误: {e}")
             return {"success": False, "message": f"无物流发货失败: {str(e)}"}
@@ -275,6 +275,7 @@ class WebSocketServiceClient:
             return await self.http_client.post(
                 f"{self.base_url}/internal/orders/cancel",
                 json={"account_id": account_id, "order_no": order_no},
+                max_retries=1,
             )
         except Exception as e:
             logger.error(f"取消订单失败: {order_no}, 错误: {e}")

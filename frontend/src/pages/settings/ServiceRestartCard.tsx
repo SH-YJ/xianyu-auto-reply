@@ -8,7 +8,7 @@
  *
  * 仅管理员可见（由父组件控制渲染）。
  */
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Tag } from '@/components/common/display/Tag'
 import { Button } from '@/components/common/form/Button'
 import { RotateCcw, Server, MessageSquare, Timer } from 'lucide-react'
@@ -47,10 +47,34 @@ export function ServiceRestartCard() {
   // 二次确认弹窗目标服务
   const [confirmKey, setConfirmKey] = useState<ServiceKey | null>(null)
 
+  // 组件挂载标记与延迟定时器引用：卸载后不再发请求/不再弹提示
+  const mountedRef = useRef(true)
+  const loadStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // 恢复轮询中的等待定时器集合（timer -> resolve），卸载时统一清理并唤醒循环退出
+  const recoveryWaitersRef = useRef<Map<ReturnType<typeof setTimeout>, () => void>>(new Map())
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      if (loadStatusTimerRef.current) {
+        clearTimeout(loadStatusTimerRef.current)
+        loadStatusTimerRef.current = null
+      }
+      recoveryWaitersRef.current.forEach((resolve, timer) => {
+        clearTimeout(timer)
+        resolve()
+      })
+      recoveryWaitersRef.current.clear()
+    }
+  }, [])
+
   // 拉取三服务在线状态
   const loadStatus = useCallback(() => {
+    if (!mountedRef.current) return Promise.resolve()
     setStatusLoading(true)
     return getServicesStatus().then((res) => {
+      if (!mountedRef.current) return
       if (res.success && res.data) {
         const map: Record<string, ServiceStatusItem> = {}
         res.data.services.forEach((s: ServiceStatusItem) => {
@@ -62,10 +86,11 @@ export function ServiceRestartCard() {
         addToast({ type: 'error', message: res.message || '服务状态查询失败' })
       }
     }).catch((error) => {
+      if (!mountedRef.current) return
       setStatusMap({})
       addToast({ type: 'error', message: getApiErrorMessage(error, '服务状态查询失败') })
     }).finally(() => {
-      setStatusLoading(false)
+      if (mountedRef.current) setStatusLoading(false)
     })
   }, [addToast])
 
@@ -84,20 +109,29 @@ export function ServiceRestartCard() {
   const waitBackendRecover = useCallback(async () => {
     const maxAttempts = 30 // 最多等约 30 次
     for (let i = 0; i < maxAttempts; i++) {
-      await new Promise((resolve) => setTimeout(resolve, 2000))
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          recoveryWaitersRef.current.delete(timer)
+          resolve()
+        }, 2000)
+        recoveryWaitersRef.current.set(timer, resolve)
+      })
+      if (!mountedRef.current) return
       try {
         const res = await fetch('/api/v1/health/ping', { method: 'GET' })
+        if (!mountedRef.current) return
         if (res.ok) {
           addToast({ type: 'success', message: '后端服务已重启完成' })
-          loadStatus()
+          void loadStatus()
           return
         }
       } catch {
         // 后端尚未恢复，继续轮询
       }
     }
+    if (!mountedRef.current) return
     addToast({ type: 'warning', message: '后端服务重启超时未恢复，请稍后手动刷新页面确认' })
-    loadStatus()
+    void loadStatus()
   }, [addToast, loadStatus])
 
   // 执行重启
@@ -106,23 +140,29 @@ export function ServiceRestartCard() {
       setRestartingKey(key)
       try {
         const res = await restartService(key)
+        if (!mountedRef.current) return
         if (res.success) {
           addToast({ type: 'success', message: res.message || '已触发重启' })
           if (key === 'backend-web') {
             // 后端自身重启：轮询等待恢复
             addToast({ type: 'info', message: '后端服务正在重启，请稍候…' })
-            waitBackendRecover()
+            void waitBackendRecover()
           } else {
             // 消息/定时任务服务：延迟刷新一次状态
-            setTimeout(loadStatus, 4000)
+            if (loadStatusTimerRef.current) clearTimeout(loadStatusTimerRef.current)
+            loadStatusTimerRef.current = setTimeout(() => {
+              loadStatusTimerRef.current = null
+              if (mountedRef.current) void loadStatus()
+            }, 4000)
           }
         } else {
           addToast({ type: 'error', message: res.message || '重启失败' })
         }
       } catch (error) {
+        if (!mountedRef.current) return
         addToast({ type: 'error', message: getApiErrorMessage(error, '重启请求失败') })
       } finally {
-        setRestartingKey(null)
+        if (mountedRef.current) setRestartingKey(null)
       }
     },
     [addToast, loadStatus, waitBackendRecover],

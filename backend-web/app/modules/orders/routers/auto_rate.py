@@ -123,6 +123,18 @@ async def update_auto_rate_config(
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="请填写评价内容")
         if config_update.rate_type == "api" and not config_update.api_url:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="请填写API地址")
+
+    # API 地址可能被运行时请求，保存前校验公网可达性防止 SSRF
+    api_url = (config_update.api_url or "").strip() or None
+    if api_url:
+        from common.services.ai.ai_url_validation import ensure_public_http_url
+
+        try:
+            await ensure_public_http_url(api_url, "评价API地址")
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+            ) from exc
     
     # 好评后消息（#232）：开启时必须填写内容；未开启时清空内容避免残留
     thanks_content = (config_update.thanks_content or "").strip() or None
@@ -142,7 +154,7 @@ async def update_auto_rate_config(
         config.enabled = config_update.enabled
         config.rate_type = config_update.rate_type
         config.text_content = config_update.text_content
-        config.api_url = config_update.api_url
+        config.api_url = api_url
         config.thanks_enabled = config_update.thanks_enabled
         config.thanks_content = thanks_content
     else:
@@ -152,7 +164,7 @@ async def update_auto_rate_config(
             enabled=config_update.enabled,
             rate_type=config_update.rate_type,
             text_content=config_update.text_content,
-            api_url=config_update.api_url,
+            api_url=api_url,
             thanks_enabled=config_update.thanks_enabled,
             thanks_content=thanks_content,
         )

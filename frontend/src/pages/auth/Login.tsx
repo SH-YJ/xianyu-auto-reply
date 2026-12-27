@@ -19,10 +19,10 @@ import { POPUP_ANNOUNCEMENT_SHOWN_KEY } from '@/components/common/business/Popup
 
 type LoginType = 'username' | 'email-password' | 'email-code'
 
-/** 记住账号密码：仅保存在当前浏览器 localStorage，不涉及服务端 */
+/** 记住账号：仅保存在当前浏览器 localStorage，不涉及服务端，不保存密码 */
 const REMEMBER_KEY = 'login_remember'
 
-type RememberedLogin = { type: 'username' | 'email-password'; account: string; password: string }
+type RememberedLogin = { type: 'username' | 'email-password'; account: string }
 
 const encodeText = (value: string) => btoa(String.fromCharCode(...new TextEncoder().encode(value)))
 
@@ -34,17 +34,39 @@ const decodeText = (value: string) => {
   }
 }
 
+const CREDENTIAL_KEYS = ['password', 'geetest_challenge', 'geetest_validate', 'geetest_seccode'] as const
+
 const loadRememberedLogin = (): RememberedLogin | null => {
   try {
     const raw = localStorage.getItem(REMEMBER_KEY)
     if (!raw) return null
-    const data = JSON.parse(raw)
+    let data: Record<string, unknown>
+    try {
+      data = JSON.parse(raw)
+    } catch {
+      // 记录不是合法 JSON（含历史遗留的潜在凭据字段）时直接移除该键
+      localStorage.removeItem(REMEMBER_KEY)
+      return null
+    }
+    // 兼容旧版本记录：无论 type 是否合法都清除历史遗留的凭据字段（剥离在 type 校验之前，
+    // 避免非法 type 的旧记录把密码长期滞留在 localStorage）
+    const hasCredentials = CREDENTIAL_KEYS.some((key) =>
+      Object.prototype.hasOwnProperty.call(data, key),
+    )
     const type = data?.type
-    if (type !== 'username' && type !== 'email-password') return null
-    const account = decodeText(data?.account || '')
-    const password = decodeText(data?.password || '')
-    if (!account || !password) return null
-    return { type, account, password }
+    if (type !== 'username' && type !== 'email-password') {
+      // type 非法：剥离过凭据的记录无法收敛出合法登录态，直接移除整个键
+      if (hasCredentials || data?.account !== undefined) {
+        localStorage.removeItem(REMEMBER_KEY)
+      }
+      return null
+    }
+    const account = decodeText(typeof data?.account === 'string' ? data.account : '')
+    if (!account) return null
+    if (hasCredentials) {
+      localStorage.setItem(REMEMBER_KEY, JSON.stringify({ type, account: encodeText(account) }))
+    }
+    return { type, account }
   } catch {
     return null
   }
@@ -56,7 +78,7 @@ export function Login() {
   const isAuthenticated = useAuthStore((s) => s.isAuthenticated)
   const addToast = useUIStore((s) => s.addToast)
 
-  // 记住的账号密码（进入页面时自动填充）
+  // 记住的账号（进入页面时自动填充）
   const [rememberedLogin] = useState(() => loadRememberedLogin())
   const [loginType, setLoginType] = useState<LoginType>(rememberedLogin?.type ?? 'username')
   const [loading, setLoading] = useState(false)
@@ -68,9 +90,9 @@ export function Login() {
 
   // Form states
   const [username, setUsername] = useState(rememberedLogin?.type === 'username' ? rememberedLogin.account : '')
-  const [password, setPassword] = useState(rememberedLogin?.type === 'username' ? rememberedLogin.password : '')
+  const [password, setPassword] = useState('')
   const [email, setEmail] = useState(rememberedLogin?.type === 'email-password' ? rememberedLogin.account : '')
-  const [emailPassword, setEmailPassword] = useState(rememberedLogin?.type === 'email-password' ? rememberedLogin.password : '')
+  const [emailPassword, setEmailPassword] = useState('')
   const [emailForCode, setEmailForCode] = useState('')
   const [captchaCode, setCaptchaCode] = useState('')
   const [verificationCode, setVerificationCode] = useState('')
@@ -301,16 +323,14 @@ export function Login() {
           role_codes: result.role_codes,
         })
         addToast({ type: 'success', message: '登录成功' })
-        // 记住 / 清除账号密码
+        // 记住 / 清除账号（不保存密码）
         if (loginType === 'email-code') {
           localStorage.removeItem(REMEMBER_KEY)
         } else if (rememberMe) {
           const account = loginType === 'username' ? username : email
-          const pwd = loginType === 'username' ? password : emailPassword
           localStorage.setItem(REMEMBER_KEY, JSON.stringify({
             type: loginType,
             account: encodeText(account),
-            password: encodeText(pwd),
           }))
         } else {
           localStorage.removeItem(REMEMBER_KEY)
@@ -582,14 +602,14 @@ export function Login() {
                 </>
               )}
 
-              {/* 记住账号密码 */}
+              {/* 记住账号 */}
               {loginType !== 'email-code' && (
                 <label className="mb-4 flex items-center gap-2 text-sm text-slate-600 dark:text-slate-300 select-none cursor-pointer">
                   <Checkbox
                     checked={rememberMe}
                     onChange={(e) => setRememberMe(e.target.checked)}
                   />
-                  记住账号密码
+                  记住账号
                 </label>
               )}
 

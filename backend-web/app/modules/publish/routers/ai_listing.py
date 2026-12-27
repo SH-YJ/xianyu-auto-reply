@@ -37,6 +37,7 @@ from common.schemas.ai_listing import (
 from common.schemas.common import ApiResponse
 from common.services.ai.ai_provider_service import fetch_ai_model_list
 from common.services.ai.ai_text_client import AiCallError, chat_completion
+from common.services.ai.ai_url_validation import ensure_public_http_url
 
 router = APIRouter(
     prefix="/ai-listing",
@@ -50,6 +51,25 @@ def _error_text(exc: Exception, fallback: str) -> str:
     """从异常里取出可展示给用户的中文消息"""
     message = getattr(exc, "message", None) or str(exc)
     return message.strip() or fallback
+
+
+async def _validate_config_urls(text_base_url: str, image_base_url: Optional[str]) -> Optional[str]:
+    """校验 AI 铺货配置里的接口地址为公网 http/https 地址（防 SSRF）
+
+    Returns:
+        校验通过返回 None，否则返回中文错误信息。
+    """
+    try:
+        await ensure_public_http_url(text_base_url, "文案接口地址")
+    except ValueError as exc:
+        return str(exc)
+    image_url = (image_base_url or "").strip()
+    if image_url:
+        try:
+            await ensure_public_http_url(image_url, "图片接口地址")
+        except ValueError as exc:
+            return str(exc)
+    return None
 
 
 # ==================== 配置管理 ====================
@@ -81,6 +101,9 @@ async def create_config(
         return ApiResponse(success=False, message="请填写文案接口密钥")
     if req.image_enabled and not req.image_api_key.strip():
         return ApiResponse(success=False, message="启用AI图片生成时请填写图片接口密钥")
+    url_error = await _validate_config_urls(req.text_base_url, req.image_base_url)
+    if url_error:
+        return ApiResponse(success=False, message=url_error)
 
     config = await AiListingConfigService(session).create(current_user.id, req.model_dump())
     return ApiResponse(success=True, message="配置已保存", data={"id": config.id})
@@ -100,6 +123,9 @@ async def update_config(
         return ApiResponse(success=False, message="配置不存在")
     if req.image_enabled and not (req.image_api_key.strip() or (existing.image_api_key or "").strip()):
         return ApiResponse(success=False, message="启用AI图片生成时请填写图片接口密钥")
+    url_error = await _validate_config_urls(req.text_base_url, req.image_base_url)
+    if url_error:
+        return ApiResponse(success=False, message=url_error)
 
     config = await service.update(config_id, current_user.id, req.model_dump())
     if not config:

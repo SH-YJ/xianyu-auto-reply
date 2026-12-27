@@ -22,10 +22,10 @@ import aiohttp
 from loguru import logger
 
 from common.utils.account.cookie_refresh import (
+    apply_cookie_updates_to_account,
     extract_cookies_from_response,
-    merge_cookies,
-    update_account_cookies_in_db,
 )
+from common.utils.account.proxy import AiohttpProxyRoute, get_account_proxy_route
 from common.utils.xianyu.xianyu_utils import generate_sign, trans_cookies
 
 # mtop API 配置（普通卖家能用，鱼小铺的 batch.offline 对个人卖家会返回无权限）
@@ -83,11 +83,17 @@ async def batch_offline_items_from_xianyu(
 
     results: list[dict] = []
     current_cookies = cookies_str
+    # 账号配置了代理时走代理，与长连接保持同一出口 IP
+    proxy_route = await get_account_proxy_route(account_id)
     try:
-        async with aiohttp.ClientSession() as http_session:
+        async with aiohttp.ClientSession(connector=proxy_route.connector) as http_session:
             for item_id in cleaned_ids:
                 ok, msg, current_cookies = await _downshelf_one(
-                    http_session, account_id, current_cookies, item_id
+                    http_session,
+                    account_id,
+                    current_cookies,
+                    item_id,
+                    proxy_route=proxy_route,
                 )
                 results.append({"item_id": item_id, "success": ok, "message": msg})
     except aiohttp.ClientError as e:
@@ -137,8 +143,12 @@ async def _downshelf_one(
     cookies_str: str,
     item_id: str,
     retry_count: int = 0,
+    proxy_route: AiohttpProxyRoute = AiohttpProxyRoute(),
 ) -> tuple[bool, str, str]:
     """下架单个商品
+
+    Args:
+        proxy_route: 账号代理路由（socks 代理由会话 connector 承担，HTTP 代理走请求级 proxy 参数）
 
     Returns:
         (是否成功, 失败原因/成功提示, 更新后的cookies)
@@ -194,17 +204,20 @@ async def _downshelf_one(
         params=params,
         data={"data": data_val},
         headers=headers,
+        proxy=proxy_route.request_proxy,
         timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
     ) as response:
         res_json = await response.json(content_type=None)
 
-        # 处理响应中的 Set-Cookie，合并更新到内存和数据库
+        # 响应 Set-Cookie 中的新字段在行锁保护下合并写回数据库，并返回合并结果供重试使用
         new_cookies = extract_cookies_from_response(response)
         if new_cookies:
-            cookies_str = merge_cookies(cookies_str, new_cookies)
-            await update_account_cookies_in_db(account_id, cookies_str)
+            cookies_str, saved = await apply_cookie_updates_to_account(
+                account_id, cookies_str, new_cookies
+            )
             logger.info(
-                f"【{account_id}】下架接口已从Set-Cookie合并 {len(new_cookies)} 个Cookie字段并更新到数据库"
+                f"【{account_id}】下架接口已从Set-Cookie合并 {len(new_cookies)} 个Cookie字段，"
+                f"{'已更新到数据库' if saved else '但写入数据库失败'}"
             )
 
         ret = res_json.get("ret", [])
@@ -222,7 +235,12 @@ async def _downshelf_one(
         if _is_token_expired(ret) and retry_count < MAX_TOKEN_RETRY:
             logger.info(f"【{account_id}】商品 {item_id} 下架令牌过期，准备重试")
             return await _downshelf_one(
-                http_session, account_id, cookies_str, item_id, retry_count + 1
+                http_session,
+                account_id,
+                cookies_str,
+                item_id,
+                retry_count + 1,
+                proxy_route=proxy_route,
             )
 
         logger.warning(f"【{account_id}】商品 {item_id} 下架失败: {ret_str}")

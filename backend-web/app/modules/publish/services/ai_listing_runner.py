@@ -16,7 +16,6 @@ import asyncio
 import random
 from typing import Any, Dict, List
 
-import httpx
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,12 +28,10 @@ from common.db.session import async_session_maker
 from common.models.ai_listing_config import AiListingConfig
 from common.models.ai_listing_task import AiListingTask
 from common.services.ai.ai_image_client import (
-    DEFAULT_IMAGE_TIMEOUT,
     SavedImage,
     cleanup_saved_images,
     generate_images,
 )
-from common.services.ai.ai_text_client import DEFAULT_TEXT_TIMEOUT
 from app.modules.items.services.xianyu_item_snapshot import as_bool
 
 # 图片生成的并发度（单任务内）与全局并发上限（跨任务）
@@ -73,7 +70,6 @@ def _resolve_price(raw_price: Any, params: Dict[str, Any]) -> float:
 
 
 async def _generate_item_images(
-    client: httpx.AsyncClient,
     config: AiListingConfig,
     keyword: str,
     title: str,
@@ -81,7 +77,6 @@ async def _generate_item_images(
     """为单条素材生成图片（受全局并发闸门约束）
 
     Args:
-        client: 复用的 httpx 客户端。
         config: AI 铺货配置。
         keyword: 生成主题。
         title: 素材标题，用于拼图片提示词。
@@ -101,8 +96,6 @@ async def _generate_item_images(
             count=int(config.image_count or 1),
             upload_dir=get_upload_path("products"),
             filename_prefix="ai",
-            timeout=DEFAULT_IMAGE_TIMEOUT,
-            client=client,
         )
 
 
@@ -191,7 +184,6 @@ async def _save_material(
 
 
 async def _process_chunk(
-    client: httpx.AsyncClient,
     session: AsyncSession,
     task_service: AiListingTaskService,
     *,
@@ -211,7 +203,7 @@ async def _process_chunk(
     images_map: Dict[int, List[SavedImage]] = {}
     if image_enabled:
         results = await asyncio.gather(
-            *[_generate_item_images(client, config, keyword, item["title"]) for _, item in entries],
+            *[_generate_item_images(config, keyword, item["title"]) for _, item in entries],
             return_exceptions=True,
         )
         for (seq, _item), result in zip(entries, results):
@@ -272,59 +264,56 @@ async def _execute_task(
     task_id = task.task_id
     total = task.total_count or 0
     image_enabled = _resolve_image_enabled(config, params)
-    timeout = max(DEFAULT_TEXT_TIMEOUT, DEFAULT_IMAGE_TIMEOUT)
 
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        seq = 1
-        while seq <= total:
+    seq = 1
+    while seq <= total:
+        if await task_service.is_canceled(task_id):
+            logger.info(f"【AI铺货】任务已被取消，停止执行 task={task_id}")
+            await task_service.mark_remaining_items_canceled(task_id)
+            return
+
+        batch_size = min(TEXT_BATCH_SIZE, total - seq + 1)
+        batch_seqs = list(range(seq, seq + batch_size))
+        try:
+            items = await generate_text_batch(None, config, params, task.keyword, batch_size)
+        except Exception as exc:
+            message = getattr(exc, "message", str(exc))
+            logger.error(f"【AI铺货】文案生成失败 task={task_id} 起始序号={seq}：{message}")
+            for failed_seq in batch_seqs:
+                await task_service.mark_item_failed(task_id, failed_seq, f"文案生成失败：{message}")
+            seq += batch_size
+            continue
+
+        # AI 少返回的部分按失败记账，保证进度总数守恒
+        for missing_seq in batch_seqs[len(items):]:
+            await task_service.mark_item_failed(task_id, missing_seq, "AI未返回该条内容")
+
+        entries = list(zip(batch_seqs, items))
+        for start in range(0, len(entries), IMAGE_CONCURRENCY):
             if await task_service.is_canceled(task_id):
                 logger.info(f"【AI铺货】任务已被取消，停止执行 task={task_id}")
                 await task_service.mark_remaining_items_canceled(task_id)
                 return
 
-            batch_size = min(TEXT_BATCH_SIZE, total - seq + 1)
-            batch_seqs = list(range(seq, seq + batch_size))
-            try:
-                items = await generate_text_batch(client, config, params, task.keyword, batch_size)
-            except Exception as exc:
-                message = getattr(exc, "message", str(exc))
-                logger.error(f"【AI铺货】文案生成失败 task={task_id} 起始序号={seq}：{message}")
-                for failed_seq in batch_seqs:
-                    await task_service.mark_item_failed(task_id, failed_seq, f"文案生成失败：{message}")
-                seq += batch_size
-                continue
+            chunk = entries[start:start + IMAGE_CONCURRENCY]
+            # 只把即将处理的这一组标记为执行中，避免取消后大量明细停在 running
+            for running_seq, _item in chunk:
+                await task_service.mark_item_running(task_id, running_seq)
 
-            # AI 少返回的部分按失败记账，保证进度总数守恒
-            for missing_seq in batch_seqs[len(items):]:
-                await task_service.mark_item_failed(task_id, missing_seq, "AI未返回该条内容")
+            await _process_chunk(
+                session,
+                task_service,
+                config=config,
+                params=params,
+                task_id=task_id,
+                owner_id=task.owner_id,
+                keyword=task.keyword,
+                entries=chunk,
+                image_enabled=image_enabled,
+            )
+            await asyncio.sleep(THROTTLE_SECONDS)
 
-            entries = list(zip(batch_seqs, items))
-            for start in range(0, len(entries), IMAGE_CONCURRENCY):
-                if await task_service.is_canceled(task_id):
-                    logger.info(f"【AI铺货】任务已被取消，停止执行 task={task_id}")
-                    await task_service.mark_remaining_items_canceled(task_id)
-                    return
-
-                chunk = entries[start:start + IMAGE_CONCURRENCY]
-                # 只把即将处理的这一组标记为执行中，避免取消后大量明细停在 running
-                for running_seq, _item in chunk:
-                    await task_service.mark_item_running(task_id, running_seq)
-
-                await _process_chunk(
-                    client,
-                    session,
-                    task_service,
-                    config=config,
-                    params=params,
-                    task_id=task_id,
-                    owner_id=task.owner_id,
-                    keyword=task.keyword,
-                    entries=chunk,
-                    image_enabled=image_enabled,
-                )
-                await asyncio.sleep(THROTTLE_SECONDS)
-
-            seq += batch_size
+        seq += batch_size
 
 
 async def run_ai_listing_task(task_id: str) -> None:

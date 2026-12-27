@@ -26,9 +26,19 @@ from app.services.xianyu.delivery_utils import (
 from app.services.xianyu.yifan_api_handler import YifanApiHandler
 from common.db.compat import db_manager
 from common.services.orders.order_service import OrderDetailService
+from common.utils.account.cookie_refresh import (
+    apply_cookie_updates_to_account,
+    extract_cookies_from_response,
+)
+from common.utils.account.proxy import AiohttpProxyRoute, resolve_aiohttp_proxy_route
 from common.utils.text.fish_nick_utils import get_buyer_fish_nick
 from common.utils.api.response_field import extract_card_api_response_content
+from common.utils.net.safe_http import pinned_aiohttp_session, read_aiohttp_text_limited, resolve_public_target
 from common.utils.xianyu.xianyu_utils import trans_cookies
+
+# 卡券 API 响应体读取上限（字节）：卡密内容可能批量、体积较大，放宽到 1MB；
+# 超过上限的异常响应直接拒绝读取，避免无上限 response.text() 拖垮内存
+_CARD_API_MAX_RESPONSE_BYTES = 1024 * 1024
 
 
 # “卡券发送成功再确认发货”开关开启时，确认发货前同步等待服务端回执的最长超时（秒）。
@@ -171,8 +181,8 @@ class AutoDeliveryHandler:
     def _safe_str(self, obj):
         return self.parent._safe_str(obj)
     
-    def _handle_response_cookies(self, response) -> None:
-        """处理响应中的set-cookie，更新本地cookie
+    async def _handle_response_cookies(self, response) -> None:
+        """处理响应中的set-cookie，合并写回数据库并同步实例内存Cookie
         
         令牌过期时服务端会在响应头中返回新的cookie（包含新的_m_h5_tk），
         存储后重试请求即可使用新的token签名
@@ -181,23 +191,30 @@ class AutoDeliveryHandler:
             response: HTTP响应对象
         """
         try:
-            from common.utils.xianyu.xianyu_utils import trans_cookies
-            
-            if 'set-cookie' in response.headers:
-                new_cookies = {}
-                for cookie in response.headers.getall('set-cookie', []):
-                    if '=' in cookie:
-                        name, value = cookie.split(';')[0].split('=', 1)
-                        new_cookies[name.strip()] = value.strip()
-                
-                if new_cookies:
-                    existing_cookies = trans_cookies(self.cookies_str)
-                    existing_cookies.update(new_cookies)
-                    self.cookies_str = '; '.join([f"{k}={v}" for k, v in existing_cookies.items()])
-                    self.cookies = existing_cookies
-                    logger.info(f"【{self.cookie_id}】已从响应中更新Cookie（含{len(new_cookies)}个字段）")
+            new_cookies = extract_cookies_from_response(response)
+            if new_cookies:
+                # 响应 Set-Cookie 中的新字段在行锁保护下合并写回数据库，并以数据库合并结果同步实例内存，
+                # 保证实例内存中的 Cookie 与数据库一致
+                self.cookies_str, saved = await apply_cookie_updates_to_account(
+                    self.cookie_id, self.cookies_str, new_cookies
+                )
+                self.cookies = trans_cookies(self.cookies_str)
+                logger.info(
+                    f"【{self.cookie_id}】已从响应中更新Cookie（含{len(new_cookies)}个字段），"
+                    f"{'已写入数据库' if saved else '但写入数据库失败'}"
+                )
         except Exception as e:
             logger.warning(f"【{self.cookie_id}】处理响应Cookie失败: {self._safe_str(e)}")
+
+    def _resolve_account_proxy_route(self) -> AiohttpProxyRoute:
+        """按实例当前生效的账号代理配置解析出站代理路由（账号未配置代理时直连）
+
+        发货链路的出站请求携带本账号 Cookie 访问闲鱼接口，必须与长连接走同一代理（同一出口 IP），
+        这里直接复用 XianyuAsync 实例的 proxy_config（已应用系统代理总开关与系统代理回退）。
+        """
+        return resolve_aiohttp_proxy_route(
+            getattr(self.parent, 'proxy_config', None), account_id=self.cookie_id
+        )
     
     async def create_session(self):
         return await self.parent.create_session()
@@ -879,18 +896,21 @@ class AutoDeliveryHandler:
                 'cookie': self.cookies_str.replace('\n', '').replace('\r', '') if self.cookies_str else '',
             }
             
-            async with aiohttp.ClientSession() as session:
+            # 账号配置了代理时走代理，与长连接保持同一出口 IP
+            proxy_route = self._resolve_account_proxy_route()
+            async with aiohttp.ClientSession(connector=proxy_route.connector) as session:
                 async with session.post(
                     'https://h5api.m.goofish.com/h5/mtop.idle.web.trade.order.detail/1.0/',
                     params=params,
                     data={'data': data_val},
                     headers=headers,
+                    proxy=proxy_route.request_proxy,
                     timeout=aiohttp.ClientTimeout(total=20)
                 ) as response:
                     res_json = await response.json()
                     
                     # 处理响应中的set-cookie，更新本地cookie（令牌过期时服务端会返回新cookie）
-                    self._handle_response_cookies(response)
+                    await self._handle_response_cookies(response)
                     
                     # 检查响应是否成功
                     ret_list = res_json.get('ret', [])
@@ -1434,6 +1454,16 @@ class AutoDeliveryHandler:
                                 logger.info(f"未获取到订单数量信息，发送单个卡券")
                         except Exception as e:
                             logger.error(f"获取订单详情失败: {self._safe_str(e)}，发送单个卡券")
+                        # 详情接口未返回有效数量时，回退使用订单表已同步的 quantity（如列表同步已写入 2）
+                        if quantity_to_send == 1 and order_id:
+                            try:
+                                od_local = db_manager.get_order_by_id(order_id)
+                                q_db = int((od_local or {}).get('quantity') or 1)
+                                if q_db > 1:
+                                    quantity_to_send = q_db
+                                    logger.info(f"从本地订单表回退获取数量: {q_db}，将发送 {q_db} 个卡券")
+                            except Exception:
+                                pass
                     elif not multi_quantity_delivery:
                         logger.info(f"商品 {item_id} 未开启多数量发货，发送单个卡券")
                     else:
@@ -2200,6 +2230,10 @@ class AutoDeliveryHandler:
                 logger.info(f'[{msg_time}] 【{self.cookie_id}】自动发货处理完成: {lock_key}')
             
             finally:
+                try:
+                    await self._clear_prefetched_group_buy(order_id)
+                except Exception:
+                    pass
                 if local_lock_acquired and local_order_lock and local_order_lock.locked():
                     local_order_lock.release()
                 # 处理完成后主动释放Redis分布式锁
@@ -2393,7 +2427,10 @@ class AutoDeliveryHandler:
         if chat_id:
             try:
                 fish_nick = await get_buyer_fish_nick(
-                    self.cookies_str, chat_id, self.cookie_id
+                    self.cookies_str,
+                    chat_id,
+                    self.cookie_id,
+                    proxy_config=getattr(self.parent, 'proxy_config', None),
                 )
                 if fish_nick:
                     # 回写实例属性，供后续写库等复用
@@ -2598,32 +2635,35 @@ class AutoDeliveryHandler:
             # 团购券码卡：在任何平台副作用（延时、确认发货接口）之前，从卡池一次性原子锁齐全部所需张数。
             # 锁不到（含规格强一致匹配不到）直接失败并交由外层写 fail_reason + 通知卖家，绝不先确认平台发货再发现无码。
             if card.get('type') == 'group_buy' and order_id:
-                pool_item_id = card.get('pool_item_id') or item_id
-                pool_account_id = card.get('pool_account_id') or self.cookie_id
-                _sn, _sv = self._resolve_order_spec_values(
-                    order_id, spec_name, spec_value,
-                    card.get('spec_name'), card.get('spec_value'), card.get('is_multi_spec'),
-                )
-                need_qty = max(1, int(required_quantity or 1))
-                batch_markers, batch_err = await self._claim_group_buy_batch(
-                    pool_item_id=pool_item_id,
-                    pool_account_id=pool_account_id,
-                    quantity=need_qty,
-                    order_item_id=item_id,
-                    item_title=item_title,
-                    order_id=order_id,
-                    target_spec_name=_sn,
-                    target_spec_value=_sv,
-                    low_stock_threshold=card.get('low_stock_threshold'),
-                )
-                if not batch_markers or len(batch_markers) < need_qty:
-                    await self.release_group_buy_codes_in_contents(batch_markers)
-                    self._last_delivery_fail_reason = batch_err or (
-                        f"团购券码池商品 {pool_item_id}{self._spec_hint(_sn, _sv)} 未取齐 {need_qty} 张券码"
+                # 缓存中已有本订单预领的券码时直接复用，绝不重复去池里领（外层循环每次只传 1 张需求）
+                cached = self._peek_prefetched_group_buy(order_id)
+                if not cached:
+                    pool_item_id = card.get('pool_item_id') or item_id
+                    pool_account_id = card.get('pool_account_id') or self.cookie_id
+                    _sn, _sv = await self._resolve_order_spec_values(
+                        order_id, spec_name, spec_value,
+                        card.get('spec_name'), card.get('spec_value'), card.get('is_multi_spec'),
                     )
-                    logger.warning(f"【{self.cookie_id}】{self._last_delivery_fail_reason}")
-                    return {"quantity_unavailable": True, "reason": self._last_delivery_fail_reason}
-                self._set_prefetched_group_buy(order_id, batch_markers)
+                    need_qty = max(1, int(required_quantity or 1))
+                    batch_markers, batch_err = await self._claim_group_buy_batch(
+                        pool_item_id=pool_item_id,
+                        pool_account_id=pool_account_id,
+                        quantity=need_qty,
+                        order_item_id=item_id,
+                        item_title=item_title,
+                        order_id=order_id,
+                        target_spec_name=_sn,
+                        target_spec_value=_sv,
+                        low_stock_threshold=card.get('low_stock_threshold'),
+                    )
+                    if not batch_markers or len(batch_markers) < need_qty:
+                        await self.release_group_buy_codes_in_contents(batch_markers)
+                        self._last_delivery_fail_reason = batch_err or (
+                            f"团购券码池商品 {pool_item_id}{self._spec_hint(_sn, _sv)} 未取齐 {need_qty} 张券码"
+                        )
+                        logger.warning(f"【{self.cookie_id}】{self._last_delivery_fail_reason}")
+                        return {"quantity_unavailable": True, "reason": self._last_delivery_fail_reason}
+                    self._set_prefetched_group_buy(order_id, batch_markers)
                 # 对接来源不可能出现在 group_buy 上，但标记类型避免外层退化分支误判
                 self._last_delivery_card_type = 'data'
 
@@ -3030,7 +3070,7 @@ class AutoDeliveryHandler:
 
     # ==================== 团购券码发货（订单绑定） ====================
 
-    def _resolve_order_spec_values(
+    async def _resolve_order_spec_values(
         self,
         order_id: str | None,
         order_sn: str | None,
@@ -3046,11 +3086,19 @@ class AutoDeliveryHandler:
             return (osn or None), (osv or None)
         if order_id:
             try:
-                from common.db.compat import db_manager
-                od = db_manager.get_order_by_id(order_id)
-                if od:
-                    osn = (od.get('spec_name') or '').strip()
-                    osv = (od.get('spec_value') or '').strip()
+                # 直接查 xy_orders 表的 spec_name/spec_value（db_manager.get_order_by_id 字典不含这两个键）
+                from common.db.session import async_session_maker
+                from common.models.xy_order import XYOrder
+                from sqlalchemy import select
+                async with async_session_maker() as session:
+                    row = (await session.execute(
+                        select(XYOrder.spec_name, XYOrder.spec_value).where(
+                            XYOrder.order_no == order_id
+                        ).limit(1)
+                    )).first()
+                if row:
+                    osn = (row[0] or '').strip()
+                    osv = (row[1] or '').strip()
                     if osn or osv:
                         return (osn or None), (osv or None)
             except Exception:
@@ -3074,6 +3122,13 @@ class AutoDeliveryHandler:
         if not markers:
             cache.pop(order_id, None)
         return marker
+
+    def _peek_prefetched_group_buy(self, order_id: str | None) -> list:
+        """只查看本订单预领缓存里剩余的标记（不弹出）"""
+        cache = getattr(self, '_gb_prefetch_cache', None)
+        if not cache or not order_id:
+            return []
+        return list(cache.get(order_id) or [])
 
     def _set_prefetched_group_buy(self, order_id: str, markers: list) -> None:
         if not hasattr(self, '_gb_prefetch_cache') or self._gb_prefetch_cache is None:
@@ -3106,7 +3161,7 @@ class AutoDeliveryHandler:
         item_id 为买家购买商品（用于票夹图标题/主图/价格）；
         pool_item_id 为实际取码池商品（不传则用 item_id，即本商品池兜底）。
         """
-        target_sn, target_sv = self._resolve_order_spec_values(
+        target_sn, target_sv = await self._resolve_order_spec_values(
             order_id, spec_name, spec_value, spec_name, spec_value, is_multi_spec
         )
         markers, _ = await self._claim_group_buy_batch(
@@ -3177,10 +3232,19 @@ class AutoDeliveryHandler:
 
                 order_acc_row = (
                     await session.execute(
-                        select(XYAccount.id).where(XYAccount.account_id == self.cookie_id)
+                        select(XYAccount.id, XYAccount.owner_id).where(
+                            XYAccount.account_id == self.cookie_id
+                        )
                     )
                 ).first()
-                order_account_pk = order_acc_row[0] if order_acc_row else pool_acc_row[0]
+                if not order_acc_row:
+                    return [], "当前订单所属账号不存在，无法领取团购券码"
+                order_account_pk, order_owner_id = order_acc_row
+                # 卡池账号必须与当前订单账号属于同一用户，防止跨用户领取券码
+                if order_owner_id is None or order_owner_id != pool_owner_id:
+                    return [], (
+                        f"团购券码卡池账号 {pool_account_id} 不属于当前订单所属用户，无法领码"
+                    )
 
                 service = GroupBuyCodeService(session)
                 await service.reset_stale_sending()
@@ -3330,6 +3394,16 @@ class AutoDeliveryHandler:
                 if not account_row:
                     return 0
                 owner_id = account_row[0]
+                if pool_acc != self.cookie_id:
+                    order_row = (
+                        await session.execute(
+                            select(XYAccount.owner_id).where(
+                                XYAccount.account_id == self.cookie_id
+                            )
+                        )
+                    ).first()
+                    if not order_row or owner_id is None or order_row[0] != owner_id:
+                        return 0
                 target_sn = (spec_name or '').strip() or None
                 target_sv = (spec_value or '').strip() or None
                 return await GroupBuyCodeService(session).count_pool_available(
@@ -3447,6 +3521,7 @@ class AutoDeliveryHandler:
         from common.models.dock_record import DockRecord
         from common.models.card import Card as CardModel
         from common.models.system_setting import SystemSetting
+        from common.models.xy_account import XYAccount
         from common.services.orders.settlement_service import SettlementService
         from decimal import Decimal, InvalidOperation
         from sqlalchemy import select
@@ -3517,6 +3592,35 @@ class AutoDeliveryHandler:
                 if not dock_record:
                     self._last_delivery_fail_reason = f"对接卡券校验失败-未找到对接记录 {dock_record_id}"
                     logger.warning(f"校验-未找到对接记录 {dock_record_id}，跳过发货")
+                    return False
+
+                if not dock_record.status or dock_record.owner_disabled:
+                    self._last_delivery_fail_reason = (
+                        f"对接卡券校验失败-对接记录 {dock_record_id} 已停用或被上级禁用"
+                    )
+                    logger.warning(
+                        f"校验-对接记录 {dock_record_id} 已停用或被上级禁用"
+                        f"（status={dock_record.status}, owner_disabled={dock_record.owner_disabled}），"
+                        f"跳过发货"
+                    )
+                    return False
+
+                # 归属校验：对接记录必须属于当前账号所属用户，防止跨用户使用对接卡券
+                owner_row = (
+                    await session.execute(
+                        select(XYAccount.owner_id).where(XYAccount.account_id == self.cookie_id)
+                    )
+                ).first()
+                account_owner_id = owner_row[0] if owner_row else None
+                if account_owner_id is None or dock_record.user_id != account_owner_id:
+                    self._last_delivery_fail_reason = (
+                        f"对接卡券校验失败-对接记录 {dock_record_id} 不属于当前账号所属用户"
+                    )
+                    logger.warning(
+                        f"校验-对接记录 {dock_record_id} 归属校验失败: "
+                        f"dock_record.user_id={dock_record.user_id}, "
+                        f"account_owner_id={account_owner_id}, cookie_id={self.cookie_id}，跳过发货"
+                    )
                     return False
                 
                 dock_level = dock_record.level
@@ -3672,6 +3776,7 @@ class AutoDeliveryHandler:
         from common.models.dock_record import DockRecord
         from common.models.card import Card as CardModel
         from common.models.system_setting import SystemSetting
+        from common.models.xy_account import XYAccount
         from common.services.orders.settlement_service import SettlementService
         from decimal import Decimal, InvalidOperation
         from sqlalchemy import select
@@ -3691,6 +3796,29 @@ class AutoDeliveryHandler:
             
             if not dock_record:
                 logger.warning(f"未找到对接记录 {dock_record_id}，跳过代理订单创建")
+                return
+
+            if not dock_record.status or dock_record.owner_disabled:
+                logger.warning(
+                    f"对接记录 {dock_record_id} 已停用或被上级禁用"
+                    f"（status={dock_record.status}, owner_disabled={dock_record.owner_disabled}），"
+                    f"跳过代理订单创建"
+                )
+                return
+
+            # 归属校验：对接记录必须属于当前账号所属用户，防止跨用户结算
+            owner_row = (
+                await session.execute(
+                    select(XYAccount.owner_id).where(XYAccount.account_id == self.cookie_id)
+                )
+            ).first()
+            account_owner_id = owner_row[0] if owner_row else None
+            if account_owner_id is None or dock_record.user_id != account_owner_id:
+                logger.warning(
+                    f"对接记录 {dock_record_id} 归属校验失败，跳过代理订单创建: "
+                    f"dock_record.user_id={dock_record.user_id}, "
+                    f"account_owner_id={account_owner_id}, cookie_id={self.cookie_id}"
+                )
                 return
             
             dock_level = dock_record.level  # 1 or 2
@@ -3904,19 +4032,30 @@ class AutoDeliveryHandler:
             if method == 'POST' and params:
                 logger.warning(f"POST请求参数: {json.dumps(params, ensure_ascii=False)}")
 
-            # 发起HTTP请求
+            # 发起HTTP请求（卡券 API 地址由规则配置：解析并固定到公网 IP 防 SSRF / DNS 重绑定）
             timeout_obj = aiohttp.ClientTimeout(total=timeout)
+            try:
+                target = await resolve_public_target(url, "卡券API地址")
+            except ValueError as exc:
+                logger.error(f"API地址校验失败: {self._safe_str(exc)}")
+                return None
 
             # 使用临时的纯净 ClientSession，避免共用闲鱼 session 导致敏感 Cookie 泄露或 Headers 冲突（如 Content-Type 冲突返回 415）
-            async with aiohttp.ClientSession() as http_session:
+            # 响应体为卡密内容（JSON 或纯文本，可能批量、体积较大），用 1MB 上限受限读取：
+            # 与同文件其它 pinned 调用的 read_aiohttp_text_limited 用法一致，防止异常响应拖垮内存
+            async with pinned_aiohttp_session(target, timeout=timeout_obj) as http_session:
                 if method == 'GET':
-                    async with http_session.get(url, headers=headers, params=params, timeout=timeout_obj) as response:
+                    async with http_session.get(
+                        url, headers=headers, params=params, timeout=timeout_obj, allow_redirects=False
+                    ) as response:
                         status_code = response.status
-                        response_text = await response.text()
+                        response_text = (await read_aiohttp_text_limited(response, _CARD_API_MAX_RESPONSE_BYTES) or "")
                 elif method == 'POST':
-                    async with http_session.post(url, headers=headers, json=params, timeout=timeout_obj) as response:
+                    async with http_session.post(
+                        url, headers=headers, json=params, timeout=timeout_obj, allow_redirects=False
+                    ) as response:
                         status_code = response.status
-                        response_text = await response.text()
+                        response_text = (await read_aiohttp_text_limited(response, _CARD_API_MAX_RESPONSE_BYTES) or "")
                 else:
                     logger.error(f"不支持的HTTP方法: {method}")
                     return None
@@ -4158,18 +4297,21 @@ class AutoDeliveryHandler:
 
             api_url = 'https://h5api.m.goofish.com/h5/mtop.idle.web.trade.rate.list/1.0/'
 
-            async with aiohttp.ClientSession() as session:
+            # 账号配置了代理时走代理，与长连接保持同一出口 IP
+            proxy_route = self._resolve_account_proxy_route()
+            async with aiohttp.ClientSession(connector=proxy_route.connector) as session:
                 async with session.post(
                     api_url,
                     params=params,
                     data={'data': data_val},
                     headers=headers,
+                    proxy=proxy_route.request_proxy,
                     timeout=aiohttp.ClientTimeout(total=20),
                 ) as response:
                     res_json = await response.json()
 
                     # 处理响应中的set-cookie，更新本地cookie（令牌过期时服务端会返回新cookie）
-                    self._handle_response_cookies(response)
+                    await self._handle_response_cookies(response)
 
                     ret_list = res_json.get('ret', []) or []
                     logger.info(
@@ -4299,7 +4441,10 @@ class AutoDeliveryHandler:
                     logger.warning(f'{pf}从数据库获取最新Cookie失败，使用内存Cookie: {db_e}')
 
                 self._current_buyer_fish_nick = await get_buyer_fish_nick(
-                    latest_cookies, chat_id, self.cookie_id
+                    latest_cookies,
+                    chat_id,
+                    self.cookie_id,
+                    proxy_config=getattr(self.parent, 'proxy_config', None),
                 )
             except Exception as nick_e:
                 logger.warning(f'{pf}获取买家闲鱼昵称失败（不影响发货流程）: {nick_e}')
@@ -4333,6 +4478,8 @@ class AutoDeliveryHandler:
                 log_prefix=pf,
                 account_pk=account_pk,
                 owner_id=account_owner_id,
+                # 规则内携带卖家 Cookie 调用闲鱼接口时走实例当前生效的代理，与长连接保持同一出口 IP
+                proxy_config=getattr(self.parent, 'proxy_config', None),
             )
         except Exception as e:
             logger.error(f'{pf}规则引擎执行异常: {self._safe_str(e)}，放行')
@@ -4520,18 +4667,21 @@ class AutoDeliveryHandler:
 
             api_url = 'https://h5api.m.goofish.com/h5/mtop.taobao.idle.trade.close.by.seller/2.0/'
 
-            async with aiohttp.ClientSession() as session:
+            # 账号配置了代理时走代理，与长连接保持同一出口 IP
+            proxy_route = self._resolve_account_proxy_route()
+            async with aiohttp.ClientSession(connector=proxy_route.connector) as session:
                 async with session.post(
                     api_url,
                     params=params,
                     data={'data': data_val},
                     headers=headers,
+                    proxy=proxy_route.request_proxy,
                     timeout=aiohttp.ClientTimeout(total=20),
                 ) as response:
                     res_json = await response.json()
 
                     # 处理响应中的set-cookie，更新本地cookie（令牌过期时服务端会返回新cookie）
-                    self._handle_response_cookies(response)
+                    await self._handle_response_cookies(response)
 
                     ret_list = res_json.get('ret', []) or []
                     logger.info(

@@ -28,8 +28,10 @@ from app.api import deps
 from app.modules.external.shared.api_route import ExternalApiRoute
 from app.modules.external.shared.response import ExternalApiResponse, external_error
 from app.modules.accounts.services.account import AccountService
-from common.models.user import User, UserStatus
+from common.models.user import UserStatus
 from common.models.xy_account import XYAccount
+from common.services.rbac.service import load_user_admin_context
+from common.services.users.secret_key_lookup import get_user_by_secret_key
 from common.utils.crypto.auth_scope import is_admin_user
 from common.utils.xianyu.xianyu_utils import trans_cookies
 
@@ -127,9 +129,7 @@ async def sync_account_cookie(
 
     # 2. 校验分销秘钥是否存在
     try:
-        user = (
-            await session.execute(select(User).where(User.secret_key == secret_key))
-        ).scalar_one_or_none()
+        user = await get_user_by_secret_key(session, secret_key)
     except Exception as exc:
         await session.rollback()
         logger.error(
@@ -142,11 +142,14 @@ async def sync_account_cookie(
             f"secret={_mask_secret(secret_key)}"
         )
         return external_error(40001, "分销秘钥无效")
-    if user.status == UserStatus.DELETED:
+    if user.status != UserStatus.ACTIVE:
         logger.warning(
-            f"[外部Cookie同步] 分销秘钥对应用户已删除 ip={client_ip} account_id={account_id}"
+            f"[外部Cookie同步] 分销秘钥对应用户不可用 ip={client_ip} account_id={account_id}"
         )
         return external_error(40001, "分销秘钥对应的用户不可用")
+
+    # 回填管理员身份与角色上下文，供后续 is_admin_user 生效（秘钥查询不经过登录态依赖）
+    await load_user_admin_context(session, user)
 
     # 3. 校验分销秘钥归属该账号所属用户（防止越权更新他人账号）；
     #    若秘钥对应用户为管理员，则不限制账号归属，可更新任意账号。

@@ -7,14 +7,20 @@
 """
 from __future__ import annotations
 
-import ipaddress
 import json
-import socket
 from typing import Optional, Tuple
-from urllib.parse import urlparse
 
 import aiohttp
 from loguru import logger
+
+from common.utils.net.safe_http import (
+    TEXT_RESPONSE_MAX_BYTES,
+    ensure_not_redirected,
+    pinned_aiohttp_session,
+    read_aiohttp_text_limited,
+    resolve_public_target,
+    resolve_public_target_sync,
+)
 
 # API 默认超时时间（秒）
 DEFAULT_API_TIMEOUT = 80
@@ -26,6 +32,9 @@ MAX_API_TIMEOUT = 120
 def validate_api_url(api_url: str) -> Tuple[bool, str]:
     """校验默认回复 API 地址是否合法且安全（防 SSRF）。
 
+    地址规则统一由 common.utils.net.safe_http 维护（显式拒绝网段 + is_global 兜底，
+    IPv4-mapped IPv6 按内嵌 IPv4 校验），避免这里重复实现后与运行时校验产生差异。
+
     Args:
         api_url: 用户填写的 API 地址
 
@@ -35,40 +44,11 @@ def validate_api_url(api_url: str) -> Tuple[bool, str]:
     if not api_url or not api_url.strip():
         return False, "API地址不能为空"
 
-    url = api_url.strip()
-    parsed = urlparse(url)
-
-    # 仅允许 http / https
-    if parsed.scheme not in ("http", "https"):
-        return False, "API地址必须以 http:// 或 https:// 开头"
-
-    host = parsed.hostname
-    if not host:
-        return False, "API地址缺少主机名"
-
-    # 解析主机名对应的所有 IP，逐个校验是否为内网/回环/保留地址
     try:
-        addr_infos = socket.getaddrinfo(host, None)
-    except socket.gaierror:
-        # 域名无法解析：保存阶段不强制拦截（可能保存时网络不可达），
-        # 真正调用时再行兜底处理。但格式本身合法，放行。
-        return True, ""
-
-    for info in addr_infos:
-        ip_str = info[4][0]
-        try:
-            ip_obj = ipaddress.ip_address(ip_str)
-        except ValueError:
-            continue
-        if (
-            ip_obj.is_private
-            or ip_obj.is_loopback
-            or ip_obj.is_link_local
-            or ip_obj.is_reserved
-            or ip_obj.is_multicast
-            or ip_obj.is_unspecified
-        ):
-            return False, "API地址不允许指向内网或回环地址"
+        # 同步解析：域名无法解析时 fail-closed，避免解析失败被用于后续 DNS 重绑定绕过
+        resolve_public_target_sync(api_url, "API地址")
+    except ValueError as exc:
+        return False, str(exc)
 
     return True, ""
 
@@ -170,9 +150,10 @@ async def call_reply_api(
     Returns:
         外部 API 返回的回复文本；失败/超时/无内容时返回 None
     """
-    valid, err = validate_api_url(api_url)
-    if not valid:
-        logger.warning(f"【{account_id}】默认回复API地址非法，跳过调用: {err}")
+    try:
+        target = await resolve_public_target(api_url, "API地址")
+    except ValueError as exc:
+        logger.warning(f"【{account_id}】默认回复API地址非法，跳过调用: {exc}")
         return None
 
     timeout_seconds = normalize_api_timeout(timeout)
@@ -188,21 +169,21 @@ async def call_reply_api(
 
     try:
         client_timeout = aiohttp.ClientTimeout(total=timeout_seconds)
-        async with aiohttp.ClientSession(timeout=client_timeout) as session:
+        async with pinned_aiohttp_session(target, timeout=client_timeout) as session:
             # 禁止自动跟随重定向：防止外部域名通过 30x 跳转到内网/回环地址
             # （如云元数据 169.254.169.254）绕过保存时的 SSRF 地址校验。
             async with session.post(
                 api_url.strip(), json=payload, allow_redirects=False
             ) as response:
+                # 收到 301/302/303/307/308 抛出带中文提示的 UnsafeRedirectError，
                 # 命中重定向直接视为非法响应，不发送任何回复
-                if response.status in (301, 302, 303, 307, 308):
-                    location = response.headers.get("Location", "")
-                    logger.warning(
-                        f"【{account_id}】默认回复API返回重定向({response.status})，"
-                        f"为防 SSRF 已拒绝跟随: {location}"
-                    )
-                    return None
-                body_text = await response.text()
+                ensure_not_redirected(
+                    response.status, response.headers, "API地址", request_url=api_url
+                )
+                # 响应体来自用户配置的外部接口：限制读取上限，按响应声明的字符集解码
+                body_text = await read_aiohttp_text_limited(
+                    response, TEXT_RESPONSE_MAX_BYTES, encoding=response.get_encoding()
+                )
                 reply = parse_api_reply(response.status, body_text)
                 if reply:
                     logger.info(f"【{account_id}】默认回复API调用成功，返回内容长度: {len(reply)}")
@@ -211,6 +192,10 @@ async def call_reply_api(
                 return reply
     except aiohttp.ClientError as exc:
         logger.warning(f"【{account_id}】默认回复API网络请求失败: {exc}")
+        return None
+    except ValueError as exc:
+        # 返回重定向（出于安全考虑不跟随）或响应体超过大小限制
+        logger.warning(f"【{account_id}】默认回复API响应被拒绝: {exc}")
         return None
     except Exception as exc:
         logger.warning(f"【{account_id}】默认回复API调用异常: {exc}")

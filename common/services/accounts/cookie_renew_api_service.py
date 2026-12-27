@@ -26,7 +26,11 @@ import aiohttp
 from loguru import logger
 
 from common.utils.xianyu.xianyu_utils import trans_cookies
-from common.utils.net.shared_http import shared_aiohttp_session
+from common.utils.account.proxy import (
+    AiohttpProxyRoute,
+    account_proxy_aiohttp_session,
+    get_account_proxy_route,
+)
 
 
 # hasLogin.do 接口地址（登录态确认续期，返回 sgcookie/tracknick/csg/unb 等）
@@ -104,10 +108,13 @@ class CookieRenewApiService:
                 step_details="Cookie为空，跳过所有续期",
             )
 
+        # 续期接口携带账号 Cookie 访问闲鱼登录接口：账号配置了代理时走代理，与长连接保持同一出口 IP
+        proxy_route = await get_account_proxy_route(account_id)
+
         # 定时任务触发：固定走 接口续期 → 浏览器续期 → 密码登录
         if source == "scheduled_task":
             logger.info(f"{log_prefix} 定时任务触发，按顺序: 接口续期 → 浏览器续期 → 密码登录")
-            return await self._renew_api_first(cookies_str, account_id, log_prefix)
+            return await self._renew_api_first(cookies_str, account_id, log_prefix, proxy_route=proxy_route)
 
         # 非定时任务：根据 havana_lgc2_77 判断
         has_long_login_token = False
@@ -120,13 +127,18 @@ class CookieRenewApiService:
 
         if has_long_login_token:
             logger.info(f"{log_prefix} 检测到 havana_lgc2_77，优先使用浏览器续期")
-            return await self._renew_browser_first(cookies_str, account_id, log_prefix)
+            return await self._renew_browser_first(cookies_str, account_id, log_prefix, proxy_route=proxy_route)
         else:
             logger.info(f"{log_prefix} 未检测到 havana_lgc2_77，优先使用接口续期")
-            return await self._renew_api_first(cookies_str, account_id, log_prefix)
+            return await self._renew_api_first(cookies_str, account_id, log_prefix, proxy_route=proxy_route)
 
     async def _renew_browser_first(
-        self, cookies_str: str, account_id: str, log_prefix: str
+        self,
+        cookies_str: str,
+        account_id: str,
+        log_prefix: str,
+        *,
+        proxy_route: AiohttpProxyRoute = AiohttpProxyRoute(),
     ) -> CookieRenewApiResult:
         """浏览器续期优先流程：浏览器续期 → 接口续期（必须） → 密码登录"""
         step_details_parts: list[str] = []
@@ -154,7 +166,9 @@ class CookieRenewApiService:
             logger.error(f"{log_prefix} 浏览器续期异常: {exc}")
 
         # ========== 第2步：接口续期（浏览器续期成功后也必须执行，确保长登录token刷新） ==========
-        result = await self._do_api_renew_with_retry(browser_cookies_str, log_prefix)
+        result = await self._do_api_renew_with_retry(
+            browser_cookies_str, log_prefix, proxy_route=proxy_route
+        )
 
         if result["long_login_has_cookies"]:
             step_details_parts.append("第2步-接口续期: 成功（setLoginSettings返回了Set-Cookie）")
@@ -201,13 +215,20 @@ class CookieRenewApiService:
         )
 
     async def _renew_api_first(
-        self, cookies_str: str, account_id: str, log_prefix: str
+        self,
+        cookies_str: str,
+        account_id: str,
+        log_prefix: str,
+        *,
+        proxy_route: AiohttpProxyRoute = AiohttpProxyRoute(),
     ) -> CookieRenewApiResult:
         """接口续期优先流程：接口续期 → 浏览器续期 → 密码登录"""
         step_details_parts: list[str] = []
 
         # ========== 第1步：接口续期 ==========
-        result = await self._do_api_renew_with_retry(cookies_str, log_prefix)
+        result = await self._do_api_renew_with_retry(
+            cookies_str, log_prefix, proxy_route=proxy_route
+        )
 
         if result["long_login_has_cookies"]:
             step_details_parts.append("第1步-接口续期: 成功（setLoginSettings返回了Set-Cookie）")
@@ -247,7 +268,9 @@ class CookieRenewApiService:
                 # 浏览器续期成功后，必须再调用 setLoginSettings.do 验证长登录token
                 # 只有 setLoginSettings 返回 Set-Cookie 才算真正续期成功
                 api_verify_result = await self._do_api_renew_with_retry(
-                    browser_renewed_cookies_str, f"{log_prefix}[浏览器后验证]"
+                    browser_renewed_cookies_str,
+                    f"{log_prefix}[浏览器后验证]",
+                    proxy_route=proxy_route,
                 )
 
                 if api_verify_result["long_login_has_cookies"]:
@@ -297,15 +320,23 @@ class CookieRenewApiService:
             step_details=" → ".join(step_details_parts),
         )
 
-    async def _do_api_renew_with_retry(self, cookies_str: str, log_prefix: str) -> dict:
+    async def _do_api_renew_with_retry(
+        self,
+        cookies_str: str,
+        log_prefix: str,
+        *,
+        proxy_route: AiohttpProxyRoute = AiohttpProxyRoute(),
+    ) -> dict:
         """执行接口续期（含一次重试）。"""
-        result = await self._do_renew_once(cookies_str, log_prefix)
+        result = await self._do_renew_once(cookies_str, log_prefix, proxy_route=proxy_route)
 
         if not result["long_login_has_cookies"]:
             logger.info(f"{log_prefix} setLoginSettings未返回Set-Cookie，2秒后重试...")
             await asyncio.sleep(2)
             retry_cookies_str = result["new_cookies_str"]
-            result = await self._do_renew_once(retry_cookies_str, f"{log_prefix}[重试]")
+            result = await self._do_renew_once(
+                retry_cookies_str, f"{log_prefix}[重试]", proxy_route=proxy_route
+            )
 
         return result
 
@@ -327,6 +358,8 @@ class CookieRenewApiService:
         self,
         cookies_str: str,
         log_prefix: str,
+        *,
+        proxy_route: AiohttpProxyRoute = AiohttpProxyRoute(),
     ) -> dict:
         """执行一次续期（依次调用三个接口并合并结果）。
 
@@ -341,7 +374,9 @@ class CookieRenewApiService:
         current_cookies_str = cookies_str
 
         # 1. 调用 hasLogin.do（登录态确认，返回 sgcookie/tracknick/csg/unb 等）
-        has_login_web_result = await self._call_has_login_web_api(current_cookies_str, log_prefix)
+        has_login_web_result = await self._call_has_login_web_api(
+            current_cookies_str, log_prefix, proxy_route=proxy_route
+        )
         web_set_cookies: list[str] = has_login_web_result["set_cookie_headers"]
         if web_set_cookies:
             all_set_cookie_headers.extend(web_set_cookies)
@@ -351,7 +386,9 @@ class CookieRenewApiService:
             )
 
         # 2. 调用 silentHasLogin.do
-        has_login_result = await self._call_has_login_api(current_cookies_str, log_prefix)
+        has_login_result = await self._call_has_login_api(
+            current_cookies_str, log_prefix, proxy_route=proxy_route
+        )
         set_cookie_headers: list[str] = has_login_result["set_cookie_headers"]
         api_success: bool = has_login_result["api_success"]
         api_message: str = has_login_result["api_message"]
@@ -364,7 +401,9 @@ class CookieRenewApiService:
             )
 
         # 3. 调用 setLoginSettings.do（长登录续期）
-        long_login_set_cookies = await self._call_set_login_settings(current_cookies_str, log_prefix)
+        long_login_set_cookies = await self._call_set_login_settings(
+            current_cookies_str, log_prefix, proxy_route=proxy_route
+        )
         long_login_has_cookies = len(long_login_set_cookies) > 0
         if long_login_set_cookies:
             all_set_cookie_headers.extend(long_login_set_cookies)
@@ -389,6 +428,8 @@ class CookieRenewApiService:
         self,
         cookies_str: str,
         log_prefix: str,
+        *,
+        proxy_route: AiohttpProxyRoute = AiohttpProxyRoute(),
     ) -> dict[str, Any]:
         """调用 hasLogin.do 接口（Web端登录态确认续期）。
 
@@ -477,12 +518,13 @@ class CookieRenewApiService:
                 f"&pageTraceId={page_trace_id}"
             )
 
-            async with shared_aiohttp_session() as http_session:
+            async with account_proxy_aiohttp_session(proxy_route) as http_session:
                 async with http_session.post(
                     _HAS_LOGIN_URL_WEB,
                     params=params,
                     data=post_data,
                     headers=headers,
+                    proxy=proxy_route.request_proxy,
                     timeout=aiohttp.ClientTimeout(total=_REQUEST_TIMEOUT_SECONDS),
                     allow_redirects=False,
                 ) as response:
@@ -540,6 +582,8 @@ class CookieRenewApiService:
         self,
         cookies_str: str,
         log_prefix: str,
+        *,
+        proxy_route: AiohttpProxyRoute = AiohttpProxyRoute(),
     ) -> dict[str, Any]:
         """调用 silentHasLogin.do 接口。
 
@@ -580,11 +624,12 @@ class CookieRenewApiService:
         }
 
         try:
-            async with shared_aiohttp_session() as http_session:
+            async with account_proxy_aiohttp_session(proxy_route) as http_session:
                 async with http_session.post(
                     _HAS_LOGIN_URL,
                     params=params,
                     headers=headers,
+                    proxy=proxy_route.request_proxy,
                     timeout=aiohttp.ClientTimeout(total=_REQUEST_TIMEOUT_SECONDS),
                     allow_redirects=False,
                 ) as response:
@@ -658,6 +703,8 @@ class CookieRenewApiService:
         self,
         cookies_str: str,
         log_prefix: str,
+        *,
+        proxy_route: AiohttpProxyRoute = AiohttpProxyRoute(),
     ) -> list[str]:
         """调用 setLoginSettings.do 续期长登录token。
 
@@ -687,12 +734,13 @@ class CookieRenewApiService:
         }
 
         try:
-            async with shared_aiohttp_session() as http_session:
+            async with account_proxy_aiohttp_session(proxy_route) as http_session:
                 async with http_session.post(
                     _SET_LOGIN_SETTINGS_URL,
                     params=params,
                     data="status=0",
                     headers=headers,
+                    proxy=proxy_route.request_proxy,
                     timeout=aiohttp.ClientTimeout(total=_REQUEST_TIMEOUT_SECONDS),
                     allow_redirects=False,
                 ) as response:

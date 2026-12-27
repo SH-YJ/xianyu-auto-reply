@@ -44,3 +44,8 @@ class DeliveryCheckContext:
 
     # 卖家所属用户ID
     owner_id: int | None = None
+
+    # 卖家账号当前生效的代理配置（proxy_type / proxy_host / proxy_port / proxy_user / proxy_pass）。
+    # 规则需要携带卖家 Cookie 调用闲鱼接口时据此走代理，与长连接保持同一出口 IP；
+    # 为空时由规则按 cookie_id 从数据库读取账号代理配置
+    proxy_config: dict[str, Any] | None = None

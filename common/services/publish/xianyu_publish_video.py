@@ -27,6 +27,11 @@ from loguru import logger
 
 from common.services.integrations.xianyu_mtop import mtop_call
 from common.services.publish.xianyu_publish_media import PublishMediaError, upload_publish_image_content
+from common.utils.net.safe_http import (
+    pinned_aiohttp_session,
+    read_aiohttp_limited,
+    resolve_public_target,
+)
 
 
 VIDEO_BIZ_CODE = "s_upload_xy_shequ"
@@ -40,6 +45,7 @@ VIDEO_MTOP_PARAMS = {"preventFallback": "true", "dataType": "jsonp"}
 VIDEO_TIMEOUT = aiohttp.ClientTimeout(total=90)
 DEFAULT_SLICE_SIZE = 2 * 1024 * 1024
 MAX_PART_RETRIES = 3
+VIDEO_DOWNLOAD_MAX_BYTES = 500 * 1024 * 1024
 
 
 class PublishVideoError(RuntimeError):
@@ -74,10 +80,18 @@ async def _read_video(video: dict[str, Any], static_root: Path | None) -> tuple[
     if not source:
         raise PublishVideoError("视频缺少本地路径或视频地址")
     if source.lower().startswith(("http://", "https://")):
+        # 视频 URL 来自用户输入：解析并固定到公网 IP（防 SSRF / DNS 重绑定）
         try:
-            async with aiohttp.ClientSession(timeout=VIDEO_TIMEOUT) as session:
-                async with session.get(source) as response:
-                    content = await response.read()
+            target = await resolve_public_target(source, "视频地址")
+        except ValueError as exc:
+            raise PublishVideoError(f"远程视频地址不合法：{exc}") from exc
+        try:
+            async with pinned_aiohttp_session(target, timeout=VIDEO_TIMEOUT) as session:
+                async with session.get(source, allow_redirects=False) as response:
+                    try:
+                        content = await read_aiohttp_limited(response, VIDEO_DOWNLOAD_MAX_BYTES)
+                    except ValueError as exc:
+                        raise PublishVideoError(f"远程视频下载失败：{exc}") from exc
                     if response.status != 200 or not content:
                         raise PublishVideoError(f"远程视频下载失败：HTTP {response.status}")
                     content_type = (response.headers.get("Content-Type") or "").split(";", 1)[0].strip()

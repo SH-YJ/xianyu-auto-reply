@@ -44,6 +44,8 @@ def create_refresh_token(
     )
 
 
-def decode_token(token: str) -> Dict[str, Any]:
+def decode_token(token: str, *, verify_exp: bool = True) -> Dict[str, Any]:
     """解析令牌（使用 backend-web 配置实例，密钥由数据库托管）"""
-    return _common_security.decode_token(token, settings=get_settings())
+    return _common_security.decode_token(
+        token, settings=get_settings(), verify_exp=verify_exp
+    )

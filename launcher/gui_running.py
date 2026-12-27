@@ -484,9 +484,23 @@ def _start_download(app, update_info):
             f"{mb_done:.1f}MB / {mb_total:.1f}MB ({pct:.0f}%)"))
 
     def _do_download():
+        expected_md5 = (update_info.get("md5") or "").strip() or None
+        expected_sha256 = (update_info.get("sha256") or "").strip() or None
+        if not expected_md5 and not expected_sha256:
+            # fail-closed：无校验值无法验证更新包完整性，不执行下载
+            def _abort_no_checksum():
+                dlg.destroy()
+                messagebox.showerror(
+                    "下载失败",
+                    "更新服务器未提供校验值，无法验证更新包，已中止下载",
+                )
+            app.root.after(0, _abort_no_checksum)
+            return
         result = download_update(
             update_info["filename"],
             progress_callback=_progress_cb,
+            expected_md5=expected_md5,
+            expected_sha256=expected_sha256,
         )
         app.root.after(0, lambda: _on_download_done(app, dlg, result))
 

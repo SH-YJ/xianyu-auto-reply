@@ -19,6 +19,11 @@ from app.services.xianyu.delivery_rules.base_rule import (
     RuleCheckResult,
 )
 from app.services.xianyu.delivery_rules.context import DeliveryCheckContext
+from common.utils.account.proxy import (
+    AiohttpProxyRoute,
+    get_account_proxy_route,
+    resolve_aiohttp_proxy_route,
+)
 
 
 class BuyerCreditRule(BaseDeliveryRule):
@@ -45,8 +50,18 @@ class BuyerCreditRule(BaseDeliveryRule):
         threshold = context.rule_config.get("threshold", 0)
         pf = context.log_prefix or f"【{context.cookie_id}】"
 
+        # 评价接口携带卖家 Cookie 访问闲鱼，按账号代理配置走代理，与长连接保持同一出口 IP
+        if context.proxy_config is not None:
+            proxy_route = resolve_aiohttp_proxy_route(
+                context.proxy_config, account_id=context.cookie_id
+            )
+        else:
+            proxy_route = await get_account_proxy_route(
+                context.cookie_id, owner_id=context.owner_id
+            )
+
         total_count = await self._check_buyer_rate_count(
-            context.cookies_str, context.buyer_id, context.cookie_id, pf
+            context.cookies_str, context.buyer_id, context.cookie_id, pf, proxy_route=proxy_route
         )
 
         # 接口异常（-1）→ 不命中，放行
@@ -95,8 +110,12 @@ class BuyerCreditRule(BaseDeliveryRule):
         cookie_id: str,
         log_prefix: str,
         retry_count: int = 0,
+        proxy_route: AiohttpProxyRoute = AiohttpProxyRoute(),
     ) -> int:
         """调用闲鱼评价接口获取买家被评价总数
+
+        Args:
+            proxy_route: 卖家账号代理路由（socks 代理由会话 connector 承担，HTTP 代理走请求级 proxy 参数）
 
         Returns:
             >=0 表示实际评价数，-1 表示接口异常
@@ -163,12 +182,13 @@ class BuyerCreditRule(BaseDeliveryRule):
 
             api_url = "https://h5api.m.goofish.com/h5/mtop.idle.web.trade.rate.list/1.0/"
 
-            async with aiohttp.ClientSession() as session:
+            async with aiohttp.ClientSession(connector=proxy_route.connector) as session:
                 async with session.post(
                     api_url,
                     params=params,
                     data={"data": data_val},
                     headers=headers,
+                    proxy=proxy_route.request_proxy,
                     timeout=aiohttp.ClientTimeout(total=20),
                 ) as response:
                     res_json = await response.json()
@@ -178,7 +198,8 @@ class BuyerCreditRule(BaseDeliveryRule):
                         if retry_count < max_retry - 1:
                             await asyncio.sleep(0.5)
                             return await self._check_buyer_rate_count(
-                                cookies_str, buyer_id, cookie_id, log_prefix, retry_count + 1
+                                cookies_str, buyer_id, cookie_id, log_prefix,
+                                retry_count + 1, proxy_route=proxy_route,
                             )
                         logger.warning(
                             f"{log_prefix}[买家信用度规则] 接口多次失败：buyer_id={buyer_id}, ret={ret_list}"
@@ -199,14 +220,16 @@ class BuyerCreditRule(BaseDeliveryRule):
             if retry_count < max_retry - 1:
                 await asyncio.sleep(0.5)
                 return await self._check_buyer_rate_count(
-                    cookies_str, buyer_id, cookie_id, log_prefix, retry_count + 1
+                    cookies_str, buyer_id, cookie_id, log_prefix,
+                    retry_count + 1, proxy_route=proxy_route,
                 )
             return -1
         except Exception as e:
             if retry_count < max_retry - 1:
                 await asyncio.sleep(0.5)
                 return await self._check_buyer_rate_count(
-                    cookies_str, buyer_id, cookie_id, log_prefix, retry_count + 1
+                    cookies_str, buyer_id, cookie_id, log_prefix,
+                    retry_count + 1, proxy_route=proxy_route,
                 )
             logger.error(f"{log_prefix}[买家信用度规则] 异常: {e}")
             return -1

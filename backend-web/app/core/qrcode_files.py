@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
+import re
 from os.path import normcase
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -122,7 +123,7 @@ class QrcodeStaticFiles(StaticFiles):
         parts = Path(normcase(path)).parts
 
         # 敏感目录：无有效登录态一律 404（不返回 403，避免暴露目录存在）
-        if parts[:2] in self.PROTECTED_PREFIXES and not _has_valid_bearer(scope):
+        if parts[:2] in self.PROTECTED_PREFIXES and not await _has_valid_bearer(scope, path):
             return Response(status_code=404, headers=NO_STORE)
 
         if parts[:2] == ("qrcode", ".current"):
@@ -140,15 +141,25 @@ class QrcodeStaticFiles(StaticFiles):
         )
 
 
-def _has_valid_bearer(scope: Scope) -> bool:
+async def _has_valid_bearer(scope: Scope, path: str = "") -> bool:
     """判断静态请求是否携带有效登录令牌。
 
     浏览器 <img> 无法设置请求头，前端展示人脸截图时会带 ?token= 查询参数，
     因此同时接受 Authorization 头与 token 查询参数。
+
+    鉴权口径与 HTTP 接口保持一致：校验令牌类型（拒绝 refresh）、用户状态、
+    令牌版本、账号到期时间；人脸截图目录还会校验账号归属（超管豁免）。
     """
     from urllib.parse import parse_qs
 
+    from sqlalchemy import select
+
     from app.core.security import decode_token
+    from common.db.session import async_session_maker
+    from common.models.user import User, UserStatus
+    from common.models.xy_account import XYAccount
+    from common.services.rbac.service import load_user_admin_context
+    from common.utils.temporal.time_utils import get_beijing_now_naive
 
     token = ""
     for raw_name, raw_value in scope.get("headers") or []:
@@ -164,8 +175,52 @@ def _has_valid_bearer(scope: Scope) -> bool:
 
     if not token:
         return False
+
     try:
-        decode_token(token)
+        payload = decode_token(token)
     except Exception:  # noqa: BLE001 - 任何解析失败都视为未登录
+        return False
+    if payload.get("type") == "refresh":
+        return False
+    sub = payload.get("sub")
+    if not sub:
+        return False
+
+    try:
+        user_id = int(sub)
+        token_ver = int(payload.get("ver") or 0)
+    except (TypeError, ValueError):
+        return False
+
+    try:
+        async with async_session_maker() as session:
+            user = await session.get(User, user_id)
+            if not user or user.status != UserStatus.ACTIVE:
+                return False
+            if token_ver != int(getattr(user, "token_version", 0) or 0):
+                return False
+            # RBAC：回填超管身份（到期校验与账号归属校验依赖 is_admin）
+            await load_user_admin_context(session, user)
+            if user.expire_at is not None and not user.is_admin:
+                if user.expire_at < get_beijing_now_naive():
+                    return False
+
+            # 人脸验证截图目录：校验路径中的 account_id 归属
+            if Path(normcase(path)).parts[:2] == ("uploads", "face"):
+                stem = Path(normcase(path)).stem
+                # 实际文件名为 face_verify_{account_id}_{YYYYMMDD}_{HHMMSS}.jpg，
+                # 时间戳本身含一个下划线，不能用 rsplit("_", 1) 截取。
+                match = re.match(r"^face_verify_(?P<account_id>.+)_\d{8}_\d{6}$", stem)
+                account = None
+                if match:
+                    account_id = match.group("account_id")
+                    account = (await session.execute(
+                        select(XYAccount).where(XYAccount.account_id == account_id)
+                    )).scalars().first()
+                if not user.is_admin and (
+                    account is None or account.owner_id != user.id
+                ):
+                    return False
+    except Exception:  # noqa: BLE001 - 查询失败一律视为未登录
         return False
     return True

@@ -10,12 +10,25 @@ from typing import Any
 import httpx
 
 from app.modules.payments.services.config import VALID_ZZCODE_PAY_TYPES
+from common.utils.net.safe_http import resolve_public_target_sync
 from common.utils.system.payment_amount import normalize_zzcode_amount
 
 logger = logging.getLogger(__name__)
 TRADE_SUCCESS = "TRADE_SUCCESS"
 _SIGN_EXCLUDED_KEYS = {"sign", "sign_type"}
 _PAY_TARGET_KEYS = ("payurl", "qrcode", "urlscheme")
+
+
+def _validate_custom_gateway(gateway: str) -> None:
+    """码支付网关（管理员可配，无官方默认值）必须指向公网地址，防止签名请求被引向内网。
+
+    Raises:
+        ValueError: 网关地址非法或指向内网/保留地址。
+    """
+    try:
+        resolve_public_target_sync(str(gateway or "").strip(), "码支付网关地址")
+    except ValueError as exc:
+        raise ValueError(f"码支付网关地址不可用：{exc}（网关必须指向公网地址）") from exc
 
 
 def _log_params(params: dict[str, Any]) -> dict[str, Any]:
@@ -52,6 +65,7 @@ class ZzcodeService:
         params["sign"] = self._sign(params)
         params["sign_type"] = "MD5"
         endpoint = self._endpoint()
+        _validate_custom_gateway(endpoint)
         headers = {"Content-Type": "application/x-www-form-urlencoded;charset=utf-8"}
         logged_params = _log_params(params)
         try:

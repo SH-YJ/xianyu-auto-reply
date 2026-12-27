@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from common.db.session import async_session_maker
 from common.models.scheduled_redelivery_log import ScheduledRedeliveryLog
 from common.models.xy_account import XYAccount
+from common.models.xy_catalog_item import XYCatalogItem
 from common.models.xy_order import XYOrder
 from common.utils.temporal.time_utils import get_beijing_now_naive
 from common.models.card import Card
@@ -251,7 +252,95 @@ class RedeliveryTask:
         
         result = await session.execute(stmt)
         return list(result.scalars().all())
-    
+
+    async def _get_item_delivery_flags(
+        self,
+        session: AsyncSession,
+        account_id: str,
+        item_id: str,
+    ) -> dict:
+        """异步获取商品级自动发货设置（等价于 common.db.compat.get_item_delivery_flags）。
+
+        查询路径：xy_accounts.account_id -> xy_catalog_items(account_id=账号主键, item_id)
+        -> metadata.auto_delivery_mode。未配置、商品不存在或读取失败时全部为 False。
+        """
+        from common.db.compat import ITEM_DELIVERY_MODES
+
+        flags = {
+            "auto_confirm": False,
+            "confirm_before_send": False,
+            "send_before_confirm": False,
+            "only_send_card": False,
+            "mode": "",
+        }
+        if not item_id:
+            return flags
+        try:
+            account_pk = (
+                await session.execute(
+                    select(XYAccount.id).where(XYAccount.account_id == account_id)
+                )
+            ).scalar_one_or_none()
+            if not account_pk:
+                return flags
+            item = (
+                await session.execute(
+                    select(XYCatalogItem).where(
+                        XYCatalogItem.account_pk == account_pk,
+                        XYCatalogItem.item_id == item_id,
+                    )
+                )
+            ).scalars().first()
+            if not item:
+                return flags
+            metadata = item.metadata_json
+            mode = (
+                (metadata.get("auto_delivery_mode") or "")
+                if isinstance(metadata, dict)
+                else ""
+            )
+        except Exception as e:
+            logger.warning(f"【{account_id}】读取商品 {item_id} 自动发货模式失败: {e}")
+            return flags
+        if mode in ITEM_DELIVERY_MODES:
+            flags["mode"] = mode
+            flags[mode] = True
+            # 与 compat 层一致：除 only_send_card 外的模式都会调用平台确认发货
+            if mode != "only_send_card":
+                flags["auto_confirm"] = True
+        return flags
+
+    async def _get_agree_deliver_config(
+        self,
+        session: AsyncSession,
+        account_id: str,
+    ) -> dict:
+        """异步获取同意后发货配置（等价于 common.db.compat.get_agree_deliver_config）。
+
+        读取 xy_accounts 的 agree_deliver_enabled / notify_message / pickup_url；
+        无记录或读取失败时返回未启用配置。
+        """
+        try:
+            row = (
+                await session.execute(
+                    select(
+                        XYAccount.agree_deliver_enabled,
+                        XYAccount.agree_deliver_notify_message,
+                        XYAccount.agree_deliver_pickup_url,
+                    ).where(XYAccount.account_id == account_id)
+                )
+            ).first()
+        except Exception as e:
+            logger.warning(f"【{account_id}】读取同意后发货配置失败: {e}")
+            return {"enabled": False, "notify_message": None, "pickup_url": None}
+        if not row:
+            return {"enabled": False, "notify_message": None, "pickup_url": None}
+        return {
+            "enabled": bool(row[0]),
+            "notify_message": row[1],
+            "pickup_url": row[2],
+        }
+
     async def _process_account(
         self,
         session: AsyncSession,
@@ -290,12 +379,15 @@ class RedeliveryTask:
 
             # 发货模式为商品级：未配置自动发货模式时只有「同意后发货」真正可用（开关开启且提货URL非空）
             # 才继续补发货；否则内部发货接口会跳过平台确认却仍发卡券，导致码发出但订单未发货。
+            # 直接复用当前 async 会话异步查询，避免 compat 同步兼容层阻塞事件循环。
             agree_deliver_ready = False
+            item_delivery_enabled = False
             try:
-                from common.db.compat import db_manager
-                item_flags = db_manager.get_item_delivery_flags(account_id, order.item_id or "")
+                item_flags = await self._get_item_delivery_flags(
+                    session, account_id, order.item_id or ""
+                )
                 item_delivery_enabled = bool(item_flags.get("mode"))
-                agree_cfg = db_manager.get_agree_deliver_config(account_id) or {}
+                agree_cfg = await self._get_agree_deliver_config(session, account_id) or {}
                 agree_deliver_ready = (
                     bool(account.agree_deliver_enabled)
                     and bool(agree_cfg.get("enabled"))

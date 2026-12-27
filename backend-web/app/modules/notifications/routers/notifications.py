@@ -111,7 +111,10 @@ async def test_notification_channel(
     
     try:
         config_data = parse_notification_config(channel_config)
-        logger.info(f"📱 测试通知渠道: {channel_type}, 配置: {config_data}")
+        logger.info(
+            f"📱 测试通知渠道: {channel_type}, 配置字段: "
+            f"{list(config_data.keys()) if isinstance(config_data, dict) else type(config_data).__name__}"
+        )
         
         if channel_type in ('ding_talk', 'dingtalk'):
             await send_dingtalk_notification(config_data, test_message)

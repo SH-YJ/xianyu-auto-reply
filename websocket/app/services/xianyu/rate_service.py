@@ -15,6 +15,15 @@ from typing import Optional, Dict, Any
 import aiohttp
 from loguru import logger
 
+from common.utils.account.cookie_refresh import (
+    apply_cookie_updates_to_account,
+    extract_cookies_from_response,
+)
+from common.utils.account.proxy import (
+    get_account_proxy_route,
+    resolve_aiohttp_proxy_route,
+)
+from common.utils.net.safe_http import pinned_aiohttp_session, resolve_public_target
 from common.utils.xianyu.xianyu_utils import generate_sign
 
 
@@ -73,15 +82,18 @@ async def check_item_belongs_to_account(account_id: str, item_id: str) -> bool:
 class RateService:
     """闲鱼评价服务"""
     
-    def __init__(self, cookie_string: str, account_id: str = None):
+    def __init__(self, cookie_string: str, account_id: str = None, proxy_config: Dict[str, Any] = None):
         """初始化评价服务
         
         Args:
             cookie_string: 账号Cookie字符串
-            account_id: 账号ID，用于日志记录（可选）
+            account_id: 账号ID，用于日志记录及令牌过期时合并写回数据库Cookie（可选）
+            proxy_config: 可选，调用方（XianyuAsync 实例）已解析好的账号代理配置；
+                不传时按 account_id 从数据库读取。账号配置了代理时请求走代理，与长连接保持同一出口 IP
         """
         self.cookie_string = cookie_string
         self.account_id = account_id
+        self.proxy_config = proxy_config
         self.cookies_dict = self._parse_cookies(cookie_string)
     
     def _parse_cookies(self, cookies_str: str) -> dict:
@@ -151,9 +163,23 @@ class RateService:
             
             url = "https://h5api.m.goofish.com/h5/mtop.taobao.idle.rate.create/4.0/"
             
+            # 账号配置了代理时走代理，与长连接保持同一出口 IP
+            if self.proxy_config is not None:
+                proxy_route = resolve_aiohttp_proxy_route(
+                    self.proxy_config, account_id=self.account_id or ""
+                )
+            else:
+                proxy_route = await get_account_proxy_route(self.account_id)
+            
             timeout = aiohttp.ClientTimeout(total=20)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(url, params=params, headers=headers, data={"data": data_val}) as response:
+            async with aiohttp.ClientSession(connector=proxy_route.connector, timeout=timeout) as session:
+                async with session.post(
+                    url,
+                    params=params,
+                    headers=headers,
+                    data={"data": data_val},
+                    proxy=proxy_route.request_proxy,
+                ) as response:
                     result = await response.json()
                     
                     # 处理响应中的set-cookie，更新本地cookie并写入数据库
@@ -192,25 +218,19 @@ class RateService:
         """
         try:
             if 'set-cookie' in response.headers:
-                new_cookies = {}
-                for cookie in response.headers.getall('set-cookie', []):
-                    if '=' in cookie:
-                        name, value = cookie.split(';')[0].split('=', 1)
-                        new_cookies[name.strip()] = value.strip()
+                new_cookies = extract_cookies_from_response(response)
                 
                 if new_cookies:
-                    self.cookies_dict.update(new_cookies)
-                    self.cookie_string = '; '.join([f"{k}={v}" for k, v in self.cookies_dict.items()])
                     log_prefix = f"【{self.account_id}】" if self.account_id else ""
-                    logger.info(f"{log_prefix}已从响应中更新Cookie（含{len(new_cookies)}个字段）")
-                    # 写入数据库
-                    if self.account_id:
-                        try:
-                            from common.utils.account.cookie_refresh import update_account_cookies_in_db
-                            await update_account_cookies_in_db(self.account_id, self.cookie_string)
-                            logger.info(f"{log_prefix}已将刷新后的Cookie写入数据库")
-                        except Exception as db_e:
-                            logger.warning(f"{log_prefix}写入数据库失败: {db_e}")
+                    # 响应 Set-Cookie 中的新字段在行锁保护下合并写回数据库，并以合并结果同步内存 Cookie
+                    self.cookie_string, saved = await apply_cookie_updates_to_account(
+                        self.account_id, self.cookie_string, new_cookies
+                    )
+                    self.cookies_dict = self._parse_cookies(self.cookie_string)
+                    logger.info(
+                        f"{log_prefix}已从响应中更新Cookie（含{len(new_cookies)}个字段），"
+                        f"{'已写入数据库' if saved else '但写入数据库失败'}"
+                    )
         except Exception as e:
             logger.warning(f"处理响应Cookie失败: {e}")
 
@@ -248,14 +268,29 @@ async def get_rate_feedback_content(account_id: str) -> Optional[str]:
                 if not config.api_url:
                     logger.warning(f"账号 {account_id} 未配置API地址")
                     return None
-                
+
+                try:
+                    target = await resolve_public_target(config.api_url, "评价API地址")
+                except ValueError as exc:
+                    logger.warning(f"账号 {account_id} 评价API地址校验未通过: {exc}")
+                    return None
+
                 logger.info(f"账号 {account_id} 从API获取评价内容: {config.api_url}")
                 timeout = aiohttp.ClientTimeout(total=30)
-                async with aiohttp.ClientSession(timeout=timeout) as http_session:
-                    async with http_session.get(config.api_url) as response:
+                async with pinned_aiohttp_session(target, timeout=timeout) as http_session:
+                    async with http_session.get(config.api_url, allow_redirects=False) as response:
+                        if 300 <= response.status < 400:
+                            logger.warning(
+                                f"账号 {account_id} API请求被重定向，拒绝跟随: status={response.status}"
+                            )
+                            return None
                         if response.status == 200:
-                            content = await response.text()
-                            content = content.strip()
+                            max_bytes = 1024 * 1024
+                            raw = await response.content.read(max_bytes + 1)
+                            if len(raw) > max_bytes:
+                                logger.warning(f"账号 {account_id} API响应超过1MB限制")
+                                return None
+                            content = raw.decode("utf-8", errors="ignore").strip()
                             if content:
                                 logger.info(f"账号 {account_id} API返回评价内容: {content[:50]}...")
                                 return content

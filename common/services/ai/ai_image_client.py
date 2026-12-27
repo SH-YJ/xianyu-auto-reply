@@ -15,8 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import ipaddress
-import socket
 from pathlib import Path
 from typing import Any, NamedTuple, Optional
 from urllib.parse import urlparse
@@ -27,6 +25,13 @@ from loguru import logger
 from common.services.ai.ai_provider_service import build_openai_url
 from common.services.ai.ai_text_client import AiCallError, request_json_with_retries
 from common.utils.media.local_image_upload import DEFAULT_MAX_SIZE, save_image_bytes
+from common.utils.net.safe_http import (
+    IMAGE_RESPONSE_MAX_BYTES,
+    PublicHttpTarget,
+    ensure_not_redirected,
+    pinned_httpx_client,
+    resolve_public_target,
+)
 
 # 默认请求超时（秒）：图片生成普遍比文案慢
 DEFAULT_IMAGE_TIMEOUT = 180.0
@@ -53,48 +58,42 @@ class SavedImage(NamedTuple):
     filepath: Path
 
 
-async def _ensure_public_http_url(url: str) -> None:
-    """校验图片地址可安全下载：必须是 http/https 且指向公网地址
+async def _resolve_image_target(url: str) -> PublicHttpTarget:
+    """解析图片地址并校验必须为公网 http/https 地址。
 
-    第三方接口返回的地址不可信，若直接 GET 就等于把服务器当跳板去访问内网
-    （数据库、管理后台、云元数据接口 169.254.169.254 等），因此这里解析域名
-    拿到真实 IP 后逐个判断，命中内网/回环/链路本地/保留地址一律拒绝。
-
-    Args:
-        url: 待校验的图片地址。
+    第三方接口返回的地址不可信，解析结果将直接用于固定 IP 下载（不再二次解析域名）。
     Raises:
         AiCallError: 协议不合法、域名解析失败或目标地址不是公网地址。
     """
-    parsed = urlparse(url)
+    parsed = urlparse(str(url or "").strip())
     if parsed.scheme not in ("http", "https"):
         raise AiCallError(f"图片地址协议不受支持：{parsed.scheme or '空'}")
     if not parsed.hostname:
         raise AiCallError("图片地址缺少主机名")
-
+    if parsed.username is not None or parsed.password is not None:
+        raise AiCallError("图片地址不允许包含用户名或密码")
     try:
-        infos = await asyncio.to_thread(socket.getaddrinfo, parsed.hostname, None)
-    except OSError as exc:
-        raise AiCallError(f"图片地址解析失败：{exc}") from exc
+        return await resolve_public_target(url, "图片地址")
+    except ValueError as exc:
+        message = str(exc)
+        if "域名无法解析" in message:
+            raise AiCallError("图片地址解析失败") from exc
+        if "解析结果非法" in message:
+            raise AiCallError("图片地址解析结果非法") from exc
+        if "不允许指向内网或保留地址" in message:
+            raise AiCallError("图片地址指向内网或保留地址，已拒绝下载") from exc
+        raise AiCallError(message) from exc
 
-    for info in infos:
-        address = info[4][0]
-        try:
-            ip = ipaddress.ip_address(address)
-        except ValueError:
-            raise AiCallError(f"图片地址解析结果非法：{address}")
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        ):
-            raise AiCallError("图片地址指向内网或保留地址，已拒绝下载")
+
+async def _ensure_public_http_url(url: str) -> None:
+    """校验图片地址可安全下载：必须是 http/https 且指向公网地址。
+
+    保留原校验入口兼容调用方；实际请求使用 ``_resolve_image_target`` 返回的固定 IP 目标。
+    """
+    await _resolve_image_target(url)
 
 
 async def _download_image(
-    client: httpx.AsyncClient,
     url: str,
     timeout: float,
     max_size: int = IMAGE_MAX_SIZE,
@@ -102,10 +101,9 @@ async def _download_image(
     """流式下载图片并限制总字节数
 
     先看 Content-Length 快速拒绝，再边收边累计实际字节，超限立即中断，
-    避免第三方返回超大文件把内存/磁盘打满。
+    避免第三方返回超大文件把内存/磁盘打满。下载连接固定到已校验公网 IP。
 
     Args:
-        client: httpx 异步客户端。
         url: 已通过安全校验的图片地址。
         timeout: 超时秒数。
         max_size: 最大字节数。
@@ -114,26 +112,34 @@ async def _download_image(
     Raises:
         AiCallError: 下载失败或超过大小上限。
     """
-    await _ensure_public_http_url(url)
+    target = await _resolve_image_target(url)
 
     size_text = f"{max_size / (1024 * 1024):.0f}MB"
     try:
-        async with client.stream("GET", url, timeout=timeout) as response:
-            # 不跟随重定向：3xx 的响应体不是图片，且跳转目标未经过 SSRF 校验
-            if response.status_code >= 300:
-                raise AiCallError(f"下载图片失败：HTTP {response.status_code}")
+        async with pinned_httpx_client(
+            target, timeout=timeout, follow_redirects=False
+        ) as client:
+            async with client.stream(
+                "GET", url, timeout=timeout, follow_redirects=False
+            ) as response:
+                # 收到 301/302/303/307/308 抛出带中文提示的 UnsafeRedirectError：
+                # 出于安全考虑不跟随重定向（跳转目标未经过 SSRF 校验），由上层跳过该图
+                ensure_not_redirected(response.status_code, response.headers, "图片地址", request_url=url)
+                # 不跟随重定向：3xx 的响应体不是图片
+                if response.status_code >= 300:
+                    raise AiCallError(f"下载图片失败：HTTP {response.status_code}")
 
-            declared = response.headers.get("content-length")
-            if declared and declared.isdigit() and int(declared) > max_size:
-                raise AiCallError(f"图片大小超过{size_text}，已跳过")
-
-            chunks: list[bytes] = []
-            total = 0
-            async for chunk in response.aiter_bytes():
-                total += len(chunk)
-                if total > max_size:
+                declared = response.headers.get("content-length")
+                if declared and declared.isdigit() and int(declared) > max_size:
                     raise AiCallError(f"图片大小超过{size_text}，已跳过")
-                chunks.append(chunk)
+
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in response.aiter_bytes():
+                    total += len(chunk)
+                    if total > max_size:
+                        raise AiCallError(f"图片大小超过{size_text}，已跳过")
+                    chunks.append(chunk)
     except httpx.TimeoutException as exc:
         raise AiCallError("下载图片超时", retryable=True) from exc
     except httpx.HTTPError as exc:
@@ -159,14 +165,12 @@ def _extract_image_payloads(data: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 async def _resolve_image_bytes(
-    client: httpx.AsyncClient,
     item: dict[str, Any],
     timeout: float,
 ) -> bytes:
     """把单个图片条目还原成字节内容
 
     Args:
-        client: httpx 异步客户端。
         item: 图片条目（含 url 或 b64_json）。
         timeout: 下载超时秒数。
     Returns:
@@ -183,7 +187,7 @@ async def _resolve_image_bytes(
 
     url = str(item.get("url") or "").strip()
     if url:
-        return await _download_image(client, url, timeout)
+        return await _download_image(url, timeout)
 
     raise AiCallError("图片接口返回的条目既没有url也没有b64_json")
 
@@ -213,7 +217,7 @@ async def generate_images(
         upload_dir: 落盘目录（一般是 get_upload_path("products")）。
         filename_prefix: 文件名前缀。
         timeout: 单次请求超时（秒）。
-        client: 复用的 httpx 客户端；为 None 时内部自建并在结束后关闭。
+        client: 兼容保留参数；为安全起见函数内部按目标地址创建固定 IP 客户端。
 
     Returns:
         已成功落盘的图片列表；部分图片失败时返回成功的那部分。
@@ -222,6 +226,11 @@ async def generate_images(
         AiCallError: 接口调用失败，或所有图片都无法落盘。
     """
     safe_count = max(1, min(int(count or 1), MAX_IMAGE_COUNT))
+    # base_url 可由用户配置，解析并固定到公网 IP（防 SSRF / DNS 重绑定）
+    try:
+        target = await resolve_public_target(base_url, "AI接口地址")
+    except ValueError as exc:
+        raise AiCallError(str(exc)) from exc
     url = build_openai_url(base_url, "/images/generations")
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     payload = {"model": model, "prompt": prompt, "size": size, "n": safe_count}
@@ -230,19 +239,22 @@ async def generate_images(
         f"【AI铺货】调用图片接口 model={model} size={size} n={safe_count} api_key长度={len(api_key or '')}"
     )
 
-    owns_client = client is None
-    http_client = client or httpx.AsyncClient(timeout=timeout)
     saved: list[SavedImage] = []
     try:
-        data = await request_json_with_retries(
-            http_client, url, headers, payload, timeout, label="图片接口"
-        )
+        async with pinned_httpx_client(
+            target, timeout=timeout, follow_redirects=False
+        ) as http_client:
+            # 图片接口可能把多张图的 base64 放进同一个 JSON，使用图片类的较大上限
+            data = await request_json_with_retries(
+                http_client, url, headers, payload, timeout, label="图片接口",
+                max_bytes=IMAGE_RESPONSE_MAX_BYTES,
+            )
         items = _extract_image_payloads(data)
 
         last_error: Optional[str] = None
         for item in items[:safe_count]:
             try:
-                content = await _resolve_image_bytes(http_client, item, timeout)
+                content = await _resolve_image_bytes(item, timeout)
                 filepath, filename = await save_image_bytes(
                     content, upload_dir, filename_prefix=filename_prefix, short_uuid=True
                 )
@@ -262,9 +274,6 @@ async def generate_images(
         # 整体失败时清理已落盘的图片，避免孤儿文件
         cleanup_saved_images(saved)
         raise
-    finally:
-        if owns_client:
-            await http_client.aclose()
 
 
 def cleanup_saved_images(images: list[SavedImage]) -> None:

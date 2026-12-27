@@ -20,6 +20,7 @@ from app.core.security import decode_token
 from common.db.session import async_session_maker
 from common.models import User, UserStatus
 from common.schemas.auth import TokenPayload
+from common.utils.crypto.security import token_version_matches
 
 settings = get_settings()
 
@@ -46,7 +47,7 @@ async def get_current_user(
         payload = TokenPayload(**decode_token(token))
     except (JWTError, ValueError):
         raise credentials_exception
-    if payload.sub is None:
+    if payload.sub is None or payload.type == "refresh":
         raise credentials_exception
 
     from sqlalchemy import select
@@ -54,6 +55,10 @@ async def get_current_user(
     user = result.scalar_one_or_none()
 
     if not user:
+        raise credentials_exception
+
+    # 令牌版本校验：登出/改密后旧令牌立即失效；缺少 ver 声明的旧令牌一律无效
+    if not token_version_matches(payload.ver, getattr(user, "token_version", 0) or 0):
         raise credentials_exception
 
     # RBAC：回填超管身份（依据 xy_user_roles 绑定，不再读已废弃的 xy_users.role）
@@ -64,9 +69,23 @@ async def get_current_user(
 
 
 async def get_current_active_user(current_user: User = Depends(get_current_user)) -> User:
-    """获取当前活跃用户"""
+    """获取当前活跃用户（校验启用状态与账号到期时间）。
+
+    expire_at 为 NULL 表示永不过期；超管不受到期限制，避免把自己锁在系统外。
+    """
     if current_user.status != UserStatus.ACTIVE:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Inactive user")
+
+    # 账号到期校验：到期后禁止访问业务接口（超管豁免）
+    if current_user.expire_at is not None and not current_user.is_admin:
+        from common.utils.temporal.time_utils import get_beijing_now_naive
+
+        # expire_at 为 naive datetime（数据库 DateTime 字段），统一按北京时间比较
+        if current_user.expire_at < get_beijing_now_naive():
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="账号已到期，请续费后再使用",
+            )
     return current_user
 
 

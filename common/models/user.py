@@ -12,11 +12,12 @@ from __future__ import annotations
 import enum
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, Enum, Index, String
-from sqlalchemy.orm import Mapped, mapped_column, relationship
+from sqlalchemy import BigInteger, DateTime, Enum, Index, Integer, String
+from sqlalchemy.orm import Mapped, mapped_column, relationship, validates
 
 from common.db.base_class import Base, TimestampMixin
 from common.utils.crypto.secret_crypto import EncryptedString
+from common.utils.crypto.secret_lookup import secret_key_lookup_hash
 
 
 class UserStatus(str, enum.Enum):
@@ -66,8 +67,18 @@ class User(TimestampMixin, Base):
     # 分销秘钥：32位随机字符，全局唯一，支持更换；用于分销接口的身份校验。
     # 加密存储（EncryptedString），密文长度约200字符，列宽经迁移扩到 VARCHAR(400)
     secret_key: Mapped[str | None] = mapped_column(EncryptedString(400), unique=True, nullable=True, comment='分销秘钥，32位随机字符，全局唯一')
+    # 加密存储后密文因随机 IV 不唯一，等值查询与唯一约束改由确定性哈希列承担：
+    # 明文经 secret_key_lookup_hash 计算，写入 secret_key 时由 @validates 自动同步维护。
+    secret_key_hash: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
+        unique=True,
+        index=True,
+        comment='分销秘钥确定性查询哈希',
+    )
     # 账号到期日（精确到时分秒）：NULL 表示永不过期；到期后 WebSocket 不再连接并自动禁用账号
     expire_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True, comment='账号到期日（精确到秒，NULL=永不过期）')
+    token_version: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0", comment="令牌版本号，登出/改密后递增使旧令牌失效")
 
     # 关系定义 - 无外键约束，通过代码控制数据一致性
     accounts: Mapped[list["XYAccount"]] = relationship(
@@ -84,6 +95,19 @@ class User(TimestampMixin, Base):
         back_populates="user",
         viewonly=True,
     )
+
+    @validates("secret_key")
+    def _sync_secret_key_hash(self, _key: str, value: str | None) -> str | None:
+        """secret_key 赋值时同步维护确定性查询哈希（空值置 NULL）。
+
+        注意：仅赋值 secret_key_hash 不触发本校验器，不会递归；对象从数据库加载
+        不走属性赋值事件，已落库的哈希不会被改写。
+        """
+        if isinstance(value, str) and value.strip():
+            self.secret_key_hash = secret_key_lookup_hash(value)
+        else:
+            self.secret_key_hash = None
+        return value
 
     # 超管身份：非持久化属性，由查询层（deps.get_current_user 等）依据
     # xy_user_roles 是否绑定 ADMIN 角色填充；未填充时按非超管处理。

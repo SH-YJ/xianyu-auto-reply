@@ -228,6 +228,9 @@ export function CardFormModal({ cardId, initialData, onClose, onSaved }: CardFor
   const [gbAllItems, setGbAllItems] = useState<Item[]>([])
   const [gbItemLoading, setGbItemLoading] = useState(false)
   const [gbSelectedItem, setGbSelectedItem] = useState<{ item_id: string; title: string; skus: ItemSku[] } | null>(null)
+  // 商品加载请求序号与当前账号引用：切换账号后丢弃旧账号的过期响应
+  const gbItemsRequestSeqRef = useRef(0)
+  const gbAccountIdRef = useRef(gbAccountId)
 
   // 切到团购券码类型时加载账号列表
   useEffect(() => {
@@ -280,9 +283,11 @@ export function CardFormModal({ cardId, initialData, onClose, onSaved }: CardFor
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cardId, formData.type])
 
-  // 切换账号：清空上一账号的商品与搜索词，选中后一次性预载该账号全部商品
+  // 切换账号：清空上一账号的商品、已选商品与搜索词，选中后一次性预载该账号全部商品
   const handleGbAccountChange = (value: string) => {
     setGbAccountId(value)
+    gbAccountIdRef.current = value
+    setGbSelectedItem(null)
     setGbAllItems([])
     setGbItemKeyword('')
     if (value) void loadGbItems(value)
@@ -290,15 +295,20 @@ export function CardFormModal({ cardId, initialData, onClose, onSaved }: CardFor
 
   // 一次性载入所选账号的商品，供搜索框在前端过滤（避免每次搜索都请求后端）
   const loadGbItems = async (accountId: string) => {
+    const seq = ++gbItemsRequestSeqRef.current
+    gbAccountIdRef.current = accountId
     try {
       setGbItemLoading(true)
       const res = await getItems(accountId)
+      // 过期响应（已切换账号或发起了更新的请求）：不覆盖当前状态
+      if (seq !== gbItemsRequestSeqRef.current || gbAccountIdRef.current !== accountId) return
       setGbAllItems(res.data || [])
     } catch {
+      if (seq !== gbItemsRequestSeqRef.current || gbAccountIdRef.current !== accountId) return
       addToast({ type: 'error', message: '加载商品失败' })
       setGbAllItems([])
     } finally {
-      setGbItemLoading(false)
+      if (seq === gbItemsRequestSeqRef.current) setGbItemLoading(false)
     }
   }
 

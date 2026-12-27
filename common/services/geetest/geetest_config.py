@@ -10,6 +10,8 @@ class GeetestConfig:
     """极验验证码配置类"""
     
     # 极验分配的captcha_id（从环境变量读取，有默认值）
+    # 注意：以下默认值仅用于开箱即用，生产环境应通过环境变量
+    # GEETEST_CAPTCHA_ID / GEETEST_PRIVATE_KEY 覆盖为自有凭证。
     CAPTCHA_ID = os.getenv("GEETEST_CAPTCHA_ID", "a30cdbb466e9349385762477cb2c7df6")
     
     # 极验分配的私钥（从环境变量读取，有默认值）
@@ -22,7 +24,7 @@ class GeetestConfig:
     CLIENT_TYPE = "web"
     
     # API地址
-    API_URL = "http://api.geetest.com"
+    API_URL = "https://api.geetest.com"
     REGISTER_URL = "/register.php"
     VALIDATE_URL = "/validate.php"
     

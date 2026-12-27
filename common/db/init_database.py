@@ -5,7 +5,8 @@
 
 功能：
 1. 创建所有数据表（如果不存在）
-2. 创建默认管理员用户 (admin/admin123)
+2. 创建默认管理员用户（初始密码随机生成并写入 data/admin_initial_password.txt，
+   可通过 ADMIN_INITIAL_PASSWORD 环境变量或服务目录 .env 指定）
 3. 初始化系统设置
 
 使用方法：
@@ -15,10 +16,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+import secrets
+import tempfile
 import warnings
 from contextlib import asynccontextmanager, contextmanager
+from pathlib import Path
 
 from loguru import logger
 from sqlalchemy import text
@@ -43,7 +48,80 @@ from common.db.schemas.scheduled_publish_rule_schema import ensure_scheduled_pub
 from common.db.schemas.payment_schema import ensure_payment_schema
 from common.db.session import async_engine, async_session_maker
 from common.utils.temporal.time_utils import get_beijing_now_naive
-from common.utils.crypto.security import generate_secret_key, get_password_hash
+from common.utils.crypto.security import (
+    generate_secret_key,
+    get_password_hash,
+    validate_password_strength,
+)
+from common.utils.crypto.secret_lookup import secret_key_lookup_hash
+
+
+# 默认管理员账号（首次建库时创建），初始密码文件名固定，便于运维查找
+_DEFAULT_ADMIN_USERNAME = "admin"
+_DEFAULT_ADMIN_EMAIL = "admin@example.com"
+_ADMIN_INITIAL_PASSWORD_FILE = "admin_initial_password.txt"
+
+
+def _resolve_admin_initial_password() -> str:
+    """读取管理员初始密码原文：进程环境变量优先，其次服务目录 .env（配置字段 admin_initial_password）。
+
+    Returns:
+        去除首尾空白后的密码；未配置返回空串（调用方据此改用随机密码）。
+    """
+    raw = (os.getenv("ADMIN_INITIAL_PASSWORD") or "").strip()
+    if raw:
+        return raw
+    try:
+        from common.core.config import get_settings
+
+        return (get_settings().admin_initial_password or "").strip()
+    except Exception as exc:
+        # 配置加载失败时按未配置处理（改用随机密码）；只记录异常类型，
+        # 避免校验异常原文带出密码输入值
+        logger.warning(f"读取 ADMIN_INITIAL_PASSWORD 配置失败，按未配置处理: {type(exc).__name__}")
+        return ""
+
+
+def _write_admin_initial_password_file(password: str, errors: list[str]) -> Path | None:
+    """把随机初始密码写入仅当前用户可读的文件，返回写入成功的文件路径。
+
+    依次尝试 <工作目录>/data/<文件名> 与系统临时目录下的同名文件；全部失败返回 None，
+    各次失败原因追加到 errors 供调用方记录日志。
+    """
+    content = "\n".join([
+        f"username={_DEFAULT_ADMIN_USERNAME}",
+        f"password={password}",
+        "# 首次启动生成，请登录后立即修改密码并删除本文件",
+        "",
+    ])
+    candidates = (
+        Path.cwd() / "data" / _ADMIN_INITIAL_PASSWORD_FILE,
+        Path(tempfile.gettempdir()) / _ADMIN_INITIAL_PASSWORD_FILE,
+    )
+    for candidate in candidates:
+        try:
+            candidate.parent.mkdir(parents=True, exist_ok=True)
+            candidate.write_text(content, encoding="utf-8")
+        except Exception as exc:
+            errors.append(f"{candidate}: {type(exc).__name__}: {exc}")
+            continue
+        try:
+            os.chmod(candidate, 0o600)
+        except OSError:
+            # Windows 不支持 POSIX 权限位，依赖目录 ACL 保护文件
+            pass
+        return candidate
+    return None
+
+
+def _remove_file_quietly(path: Path | None) -> None:
+    """删除本次运行刚写出的初始密码文件（管理员最终未创建时避免遗留误导性文件）。"""
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning(f"清理未使用的初始密码文件失败 {path}: {exc}")
 
 
 # 建表/改表时的锁等待上限（秒）。MySQL 的 lock_wait_timeout 默认 31536000 秒（一年），
@@ -2327,6 +2405,9 @@ class DatabaseInitializer:
             ("dock_code", "VARCHAR(32) DEFAULT NULL UNIQUE COMMENT '对接码，用于分销商识别'", "login_locked_until"),
             ("secret_key", "VARCHAR(400) DEFAULT NULL UNIQUE COMMENT '分销秘钥，32位随机字符，全局唯一（加密存储）'", "dock_code"),
             ("expire_at", "DATETIME DEFAULT NULL COMMENT '账号到期日（精确到秒，NULL=永不过期）'", "secret_key"),
+            ("token_version", "INT NOT NULL DEFAULT 0 COMMENT '令牌版本号，登出/改密后递增使旧令牌失效'", "expire_at"),
+            # 加密存储后密文随机 IV 无法等值查询，用明文确定性哈希承担等值查询与唯一约束
+            ("secret_key_hash", "VARCHAR(64) DEFAULT NULL COMMENT '分销秘钥确定性查询哈希'", "token_version"),
         ],
         "xy_default_replies": [
             ("item_id", "VARCHAR(64) DEFAULT NULL COMMENT '商品ID'", "account_id"),
@@ -2392,8 +2473,11 @@ class DatabaseInitializer:
             async with init_advisory_lock():
                 # 使用上下文管理器抑制初始化时的重复警告日志
                 with suppress_db_warnings():
-                    # 1. 创建所有表
+                    # 1. 创建所有表（末尾包含存量敏感字段加密迁移）
                     await self.create_all_tables()
+
+                    # 1.0.1 主密钥可用性探测：库中已有密文但密钥缺失/不匹配时阻止带病启动
+                    await self.verify_encrypted_secrets_readable()
 
                     # 通知查询依赖这些字段；缺失时必须阻止启动，避免通知静默中断。
                     async with ddl_connection() as conn:
@@ -2464,6 +2548,9 @@ class DatabaseInitializer:
                     # 9. 为历史用户回填分销秘钥（secret_key 为空的存量用户）
                     await self.backfill_user_secret_keys()
 
+                    # 9.1 回填分销秘钥确定性查询哈希并补建唯一索引（兼容存量明文/密文）
+                    await self.migrate_user_secret_key_hashes()
+
                     # 10. 迁移存量团购券码为 group_buy 类型卡券（一次性）
                     await self.migrate_group_buy_code_cards()
 
@@ -2522,13 +2609,20 @@ class DatabaseInitializer:
         - secret_key 列宽扩至 VARCHAR(400)（Fernet 密文约 200 字符）
         - 仅加密无 enc:v1: 前缀的历史明文；读取端兼容明文/密文混合状态
         """
-        import os
+        from common.utils.crypto.secret_crypto import (
+            EncryptionKeyError,
+            check_encryption_key,
+            encrypt_secret,
+            is_encrypted,
+        )
 
-        from common.utils.crypto.secret_crypto import encrypt_secret, is_encrypted
-
-        if not (os.getenv("SECRET_ENCRYPTION_KEY") or "").strip():
+        configured, key_error = check_encryption_key()
+        if not configured:
             logger.info("未配置 SECRET_ENCRYPTION_KEY，跳过敏感字段加密迁移（明文模式）")
             return
+        if key_error:
+            # fail-closed：密钥已配置但不可用时绝不退回明文落库，直接阻止启动
+            raise EncryptionKeyError(key_error)
 
         try:
             async with ddl_connection() as conn:
@@ -2561,7 +2655,13 @@ class DatabaseInitializer:
                         updates = {}
                         for col, value in zip(columns, row[1:]):
                             if isinstance(value, str) and value and not is_encrypted(value):
-                                updates[col] = encrypt_secret(value)
+                                encrypted_value = encrypt_secret(value)
+                                if is_encrypted(encrypted_value):
+                                    updates[col] = encrypted_value
+                                else:
+                                    logger.warning(
+                                        f"列 {table}.{col} 记录 {row_id} 加密未生效（密钥配置异常），已跳过"
+                                    )
                         if updates:
                             set_clause = ", ".join(f"{col} = :{col}" for col in updates)
                             await session.execute(
@@ -2572,13 +2672,15 @@ class DatabaseInitializer:
                                 encrypted_counts[col] = encrypted_counts.get(col, 0) + 1
                 await session.commit()
 
-                # 3. metadata_json.ai_reply_settings.api_key（JSON 内字段，无法用列级 TypeDecorator）
+                # 3. metadata JSON 内的 ai_reply_settings.api_key（JSON 内字段，无法用列级 TypeDecorator）
+                #    注意：xy_accounts 的真实列名是 metadata（与建表 DDL 及 ORM mapped_column("metadata") 一致），
+                #    metadata_json 只是 ORM 属性名，不能出现在原生 SQL 中
                 import json as _json
 
                 rows = (await session.execute(text(
-                    "SELECT id, metadata_json FROM xy_accounts "
-                    "WHERE JSON_VALID(metadata_json) "
-                    "AND JSON_EXTRACT(metadata_json, '$.ai_reply_settings.api_key') IS NOT NULL"
+                    "SELECT id, `metadata` FROM xy_accounts "
+                    "WHERE JSON_VALID(`metadata`) "
+                    "AND JSON_EXTRACT(`metadata`, '$.ai_reply_settings.api_key') IS NOT NULL"
                 ))).all()
                 api_n = 0
                 for row_id, meta in rows:
@@ -2596,11 +2698,17 @@ class DatabaseInitializer:
                         continue
                     key = ai_settings.get("api_key")
                     if isinstance(key, str) and key and not is_encrypted(key):
+                        encrypted_key = encrypt_secret(key)
+                        if not is_encrypted(encrypted_key):
+                            logger.warning(
+                                f"xy_accounts.metadata JSON 内 ai_reply_settings.api_key 记录 {row_id} 加密未生效，已跳过"
+                            )
+                            continue
                         await session.execute(text(
-                            "UPDATE xy_accounts SET metadata_json = "
-                            "JSON_SET(metadata_json, '$.ai_reply_settings.api_key', :k) "
+                            "UPDATE xy_accounts SET `metadata` = "
+                            "JSON_SET(`metadata`, '$.ai_reply_settings.api_key', :k) "
                             "WHERE id = :rid"
-                        ), {"k": encrypt_secret(key), "rid": row_id})
+                        ), {"k": encrypted_key, "rid": row_id})
                         api_n += 1
                 if api_n:
                     await session.commit()
@@ -2612,6 +2720,230 @@ class DatabaseInitializer:
                 logger.info("✓ 敏感字段无需加密（无历史明文）")
         except Exception as e:
             logger.error(f"✗ 敏感字段加密迁移失败（不影响启动，下次启动重试）: {e}")
+
+    async def verify_encrypted_secrets_readable(self):
+        """启动探测：库中已有的字段密文必须能被当前主密钥解密（fail-closed）。
+
+        在存量加密迁移之后、任何业务写入之前执行：
+        - 从 ORM 元数据动态找出所有 EncryptedText / EncryptedString 列（不硬编码表名）；
+        - 每列取样一条 enc:v1: 密文，用与运行期完全相同的 Fernet 实例解密；
+        - 存在密文但密钥缺失、或任一样本解密失败 → 抛出 EncryptionKeyError 阻止启动，
+          避免带病启动后密文无法读取、新写入退回明文。
+
+        探测自身的数据库/查询异常（表或列不存在、连接错误等）只告警并跳过，不阻止启动。
+        """
+        from common.utils.crypto.secret_crypto import (
+            ENCRYPTION_PREFIX,
+            EncryptionKeyError,
+            can_decrypt_ciphertext,
+            check_encryption_key,
+            find_encrypted_columns,
+        )
+
+        try:
+            targets = find_encrypted_columns()
+        except Exception as e:
+            logger.warning(f"✗ 无法枚举加密字段列，跳过主密钥可用性探测: {e}")
+            return
+
+        unreadable: list[str] = []
+        for table, column in targets:
+            try:
+                async with async_session_maker() as session:
+                    row = (await session.execute(text(
+                        f"SELECT `{column}` FROM `{table}` "
+                        f"WHERE `{column}` LIKE '{ENCRYPTION_PREFIX}%' LIMIT 1"
+                    ))).first()
+            except Exception as e:
+                logger.warning(
+                    f"✗ 探测加密列 {table}.{column} 失败（表或列不存在、连接异常等），已跳过: {e}"
+                )
+                continue
+            if row is None or row[0] is None:
+                continue
+            if not can_decrypt_ciphertext(row[0]):
+                unreadable.append(f"{table}.{column}")
+
+        # JSON 列内嵌密文探测：EncryptedType 的 TypeDecorator 无法覆盖 JSON 内字段
+        # （如 xy_accounts.metadata JSON 内的 ai_reply_settings.api_key，
+        # 由 migrate_plaintext_secrets 加密），这里对已知位置补充取样，
+        # 防止密钥失效时带病启动后 AI 回复密钥无法读取。
+        import json
+
+        def _walk_json_encrypted_values(node: object, path: str):
+            """递归找出 JSON 结构中所有 enc:v1: 前缀的密文字符串，返回 (路径, 密文)。"""
+            if isinstance(node, dict):
+                for key, value in node.items():
+                    yield from _walk_json_encrypted_values(value, f"{path}.{key}" if path else key)
+            elif isinstance(node, list):
+                for index, value in enumerate(node):
+                    yield from _walk_json_encrypted_values(value, f"{path}[{index}]")
+            elif isinstance(node, str) and node.startswith(ENCRYPTION_PREFIX):
+                yield path, node
+
+        try:
+            async with async_session_maker() as session:
+                json_row = (await session.execute(text(
+                    "SELECT `metadata` FROM xy_accounts "
+                    f"WHERE `metadata` LIKE '%{ENCRYPTION_PREFIX}%' LIMIT 1"
+                ))).first()
+        except Exception as e:
+            logger.warning(
+                f"✗ 探测 JSON 内嵌密文列 xy_accounts.metadata 失败（表或列不存在、连接异常等），已跳过: {e}"
+            )
+            json_row = None
+        if json_row is not None and json_row[0] is not None:
+            meta = json_row[0]
+            if isinstance(meta, (bytes, bytearray)):
+                meta = meta.decode("utf-8", errors="replace")
+            if isinstance(meta, str):
+                try:
+                    meta = json.loads(meta)
+                except Exception as e:
+                    # JSON 解析失败只告警跳过，不阻止启动：列级密文探测已覆盖主要 fail-closed 场景
+                    logger.warning(f"✗ xy_accounts.metadata JSON 解析失败，跳过内嵌密文探测: {e}")
+                    meta = None
+            if isinstance(meta, dict):
+                for value_path, ciphertext in _walk_json_encrypted_values(meta, ""):
+                    if not can_decrypt_ciphertext(ciphertext):
+                        unreadable.append(f"xy_accounts.metadata.{value_path}")
+
+        if not unreadable:
+            logger.info("✓ 主密钥可用性探测通过（库中密文均可解密，或暂无密文）")
+            return
+
+        shown = unreadable[:5]
+        detail = "、".join(shown)
+        if len(unreadable) > len(shown):
+            detail += f" 等共 {len(unreadable)} 处"
+        if not check_encryption_key()[0]:
+            raise EncryptionKeyError(
+                f"库中存在已加密字段（{detail}），但当前未配置 SECRET_ENCRYPTION_KEY，无法解密。"
+                "为避免账号凭证无法读取，服务拒绝启动；"
+                "请恢复生成这些密文时使用的原密钥后重启"
+            )
+        raise EncryptionKeyError(
+            f"当前 SECRET_ENCRYPTION_KEY 与库中已有密文不匹配，无法解密的字段：{detail}。"
+            "为避免账号凭证无法读取、新写入退回明文，服务拒绝启动；"
+            "请恢复生成这些密文时使用的原密钥后重启，切勿直接更换新密钥"
+        )
+
+    async def migrate_user_secret_key_hashes(self):
+        """回填并校正 xy_users.secret_key_hash，并补建唯一索引（幂等，失败不阻塞启动）。
+
+        背景：secret_key 使用 Fernet 加密存储，随机 IV 导致密文不唯一，
+        无法直接做等值查询与唯一约束；这里按明文（密文先解密）算确定性查询哈希：
+        - secret_key 为空 -> secret_key_hash 置 NULL
+        - 无法解密的密文跳过并告警，不覆盖已有哈希
+        - 历史重复秘钥仅保留 id 最小的一条（优先已有正确哈希），其余置 NULL 并告警
+        - 先清空旧哈希再写入新哈希，避免唯一索引下新旧值交替冲突
+        - 最后创建 uk_users_secret_key_hash 唯一索引，失败仅告警
+        """
+        from common.utils.crypto.secret_crypto import decrypt_secret, is_encrypted
+
+        try:
+            async with async_session_maker() as session:
+                rows = (
+                    await session.execute(text(
+                        "SELECT id, secret_key, secret_key_hash FROM xy_users ORDER BY id"
+                    ))
+                ).all()
+                current_hashes = {row[0]: row[2] for row in rows}
+                updates: dict[int, str | None] = {}
+                by_hash: dict[str, list[tuple[int, str | None]]] = {}
+
+                for row_id, raw_key, current_hash in rows:
+                    if raw_key is None or (isinstance(raw_key, str) and not raw_key.strip()):
+                        if current_hash is not None:
+                            updates[row_id] = None
+                        continue
+                    plain_key = decrypt_secret(raw_key)
+                    if is_encrypted(plain_key):
+                        logger.warning(
+                            f"✗ 用户 {row_id} 分销秘钥解密失败"
+                            "（请检查 SECRET_ENCRYPTION_KEY），跳过哈希回填"
+                        )
+                        continue
+                    desired = secret_key_lookup_hash(str(plain_key))
+                    by_hash.setdefault(desired, []).append((row_id, current_hash))
+
+                for desired, members in by_hash.items():
+                    if len(members) == 1:
+                        row_id, current_hash = members[0]
+                        if current_hash != desired:
+                            updates[row_id] = desired
+                        continue
+                    # 重复秘钥：优先保留已有正确哈希的记录，否则保留 id 最小者
+                    keeper_id, keeper_current = next(
+                        (item for item in members if item[1] == desired),
+                        members[0],
+                    )
+                    dup_ids = [rid for rid, _ in members if rid != keeper_id]
+                    logger.warning(
+                        f"✗ 检测到重复分销秘钥，保留用户 {keeper_id} 的哈希，"
+                        f"其余置空: {dup_ids}"
+                    )
+                    if keeper_current != desired:
+                        updates[keeper_id] = desired
+                    for rid, current_hash in members:
+                        if rid != keeper_id and current_hash is not None:
+                            updates[rid] = None
+
+                if updates:
+                    clear_ids = [
+                        rid for rid in updates if current_hashes.get(rid) is not None
+                    ]
+                    if clear_ids:
+                        await session.execute(
+                            text("UPDATE xy_users SET secret_key_hash = NULL WHERE id = :rid"),
+                            [{"rid": rid} for rid in clear_ids],
+                        )
+                    set_rows = [
+                        {"hash": new_hash, "rid": rid}
+                        for rid, new_hash in updates.items()
+                        if new_hash is not None
+                    ]
+                    if set_rows:
+                        await session.execute(
+                            text(
+                                "UPDATE xy_users SET secret_key_hash = :hash WHERE id = :rid"
+                            ),
+                            set_rows,
+                        )
+                    await session.commit()
+                    logger.info(f"✓ 用户分销秘钥哈希回填完成：更新 {len(updates)} 条")
+                else:
+                    logger.info("✓ 用户分销秘钥哈希无需回填")
+
+            # 补建唯一索引（NULL 不参与唯一性冲突；重复/失败仅告警不阻塞启动）
+            try:
+                async with ddl_connection() as conn:
+                    index_exists = (await conn.execute(text(
+                        "SELECT COUNT(*) FROM information_schema.STATISTICS "
+                        "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'xy_users' "
+                        "AND INDEX_NAME = 'uk_users_secret_key_hash'"
+                    ))).scalar()
+                    if not index_exists:
+                        duplicate = (await conn.execute(text(
+                            "SELECT secret_key_hash FROM xy_users "
+                            "WHERE secret_key_hash IS NOT NULL "
+                            "GROUP BY secret_key_hash HAVING COUNT(*) > 1 LIMIT 1"
+                        ))).scalar()
+                        if duplicate is not None:
+                            logger.warning(
+                                "✗ xy_users 存在重复 secret_key_hash，"
+                                "跳过 uk_users_secret_key_hash 唯一索引创建"
+                            )
+                        else:
+                            await conn.execute(text(
+                                "ALTER TABLE xy_users ADD UNIQUE KEY "
+                                "uk_users_secret_key_hash (secret_key_hash)"
+                            ))
+                            logger.info("✓ xy_users: 创建 uk_users_secret_key_hash 唯一索引")
+            except Exception as e:
+                logger.warning(f"✗ xy_users uk_users_secret_key_hash 创建失败: {e}")
+        except Exception as e:
+            logger.warning(f"✗ 用户分销秘钥哈希回填失败（不影响启动，下次重试）: {e}")
 
     async def init_data_dictionaries(self):
         """幂等初始化数据字典中的枚举值。"""
@@ -4106,7 +4438,16 @@ class DatabaseInitializer:
 
 
     async def create_default_admin(self):
-        """创建默认管理员用户 (admin/admin123) 并绑定 ADMIN 角色"""
+        """创建默认管理员用户并绑定 ADMIN 角色。
+
+        初始密码来源（优先级从高到低）：
+        1. 进程环境变量 ADMIN_INITIAL_PASSWORD，其次服务目录 .env 中的同名配置；
+           必须满足密码强度策略，否则记录 error 并改用随机密码（不会因此拒绝创建管理员）。
+        2. 随机生成，并写入 admin_initial_password.txt（日志只输出文件绝对路径）。
+
+        随机密码必须先成功落盘才会提交创建管理员的事务；落盘失败则不创建管理员并回滚。
+        任何日志都不会输出密码明文。
+        """
         logger.info("检查默认管理员用户...")
         
         try:
@@ -4121,34 +4462,101 @@ class DatabaseInitializer:
                     logger.info("✓ 管理员用户已存在，跳过创建")
                     return
                 
-                # 使用 passlib 创建密码哈希
-                password_hash = get_password_hash("admin123")
-                
-                # 插入管理员用户（role 列已废弃，超管身份由角色绑定决定）
-                await session.execute(
-                    text("""
-                        INSERT INTO xy_users (username, email, password_hash, status, created_at, updated_at)
-                        VALUES ('admin', 'admin@example.com', :password_hash, 'ACTIVE', NOW(), NOW())
-                    """),
-                    {"password_hash": password_hash}
-                )
-
-                # 绑定 ADMIN 角色（rbac 表由 init_all 中更早的 ensure_rbac_schema 建好）
-                await session.execute(
-                    text(
-                        "INSERT IGNORE INTO xy_user_roles (user_id, role_id) "
-                        "SELECT u.id, r.id FROM xy_users u JOIN xy_roles r ON r.code = 'ADMIN' "
-                        "WHERE u.username = 'admin'"
+                initial_password = _resolve_admin_initial_password()
+                password_from_config = bool(initial_password)
+                if password_from_config:
+                    strength_error = validate_password_strength(
+                        initial_password,
+                        username=_DEFAULT_ADMIN_USERNAME,
+                        email=_DEFAULT_ADMIN_EMAIL,
                     )
-                )
-                await session.commit()
+                    if strength_error:
+                        logger.error(
+                            "✗ ADMIN_INITIAL_PASSWORD 不满足密码强度策略（{}），已改用随机初始密码",
+                            strength_error,
+                        )
+                        initial_password = ""
+                        password_from_config = False
+                
+                # 随机分支：先把密码写到仅当前用户可读的文件，落盘成功后才创建管理员
+                password_file = None
+                if not password_from_config:
+                    initial_password = secrets.token_urlsafe(12)
+                    write_errors: list[str] = []
+                    password_file = _write_admin_initial_password_file(initial_password, write_errors)
+                    if password_file is None:
+                        await session.rollback()
+                        logger.error(
+                            "✗ 随机初始密码无法写入文件，已回滚、未创建管理员账号: {}。"
+                            "恢复步骤：设置 ADMIN_INITIAL_PASSWORD（环境变量或服务目录 .env，"
+                            "需满足密码强度策略）后重启服务，启动时会自动创建管理员；"
+                            "或恢复工作目录与系统临时目录的写权限后重启",
+                            "; ".join(write_errors),
+                        )
+                        return
+                
+                # 使用 passlib 创建密码哈希（CPU 密集计算放到线程池，避免阻塞事件循环）
+                password_hash = await asyncio.to_thread(get_password_hash, initial_password)
+                
+                try:
+                    # 插入管理员用户（role 列已废弃，超管身份由角色绑定决定）
+                    await session.execute(
+                        text("""
+                            INSERT INTO xy_users (username, email, password_hash, status, created_at, updated_at)
+                            VALUES (:username, :email, :password_hash, 'ACTIVE', NOW(), NOW())
+                        """),
+                        {
+                            "username": _DEFAULT_ADMIN_USERNAME,
+                            "email": _DEFAULT_ADMIN_EMAIL,
+                            "password_hash": password_hash,
+                        }
+                    )
+
+                    # 绑定 ADMIN 角色（rbac 表由 init_all 中更早的 ensure_rbac_schema 建好）
+                    await session.execute(
+                        text(
+                            "INSERT IGNORE INTO xy_user_roles (user_id, role_id) "
+                            "SELECT u.id, r.id FROM xy_users u JOIN xy_roles r ON r.code = 'ADMIN' "
+                            "WHERE u.username = :username"
+                        ),
+                        {"username": _DEFAULT_ADMIN_USERNAME},
+                    )
+                    await session.commit()
+                except Exception:
+                    # 管理员最终未能创建：删除刚写出的密码文件，避免遗留误导性文件
+                    _remove_file_quietly(password_file)
+                    raise
                 
                 logger.info("✓ 默认管理员用户创建成功（已绑定 ADMIN 角色）")
-                logger.info("  用户名: admin")
-                logger.info("  密码: admin123")
+                logger.info(f"  用户名: {_DEFAULT_ADMIN_USERNAME}")
+                if password_from_config:
+                    logger.info(
+                        "  初始密码来自 ADMIN_INITIAL_PASSWORD 配置（环境变量或服务目录 .env），"
+                        "请登录后立即修改并清理部署配置中的明文初始密码"
+                    )
+                else:
+                    logger.info(
+                        "  初始密码已写入文件 {}（仅当前用户可读，请登录后立即修改并删除）",
+                        os.path.abspath(password_file),
+                    )
                 
-        except IntegrityError:
-            logger.info("✓ 管理员用户已存在，跳过创建")
+        except IntegrityError as e:
+            # IntegrityError 需二次确认：username=admin 已存在属正常幂等跳过；
+            # 不存在则是 email 唯一索引等其它唯一约束冲突，fail-closed 抛出让启动失败暴露配置问题。
+            # str(e) 只含约束名与冲突值（如 email），不含密码等敏感值，可直接记录。
+            async with async_session_maker() as session:
+                admin_exists = (await session.execute(
+                    text("SELECT id FROM xy_users WHERE username = :u LIMIT 1"),
+                    {"u": _DEFAULT_ADMIN_USERNAME},
+                )).first()
+            if admin_exists:
+                logger.info("✓ 管理员用户已存在，跳过创建")
+            else:
+                logger.error(
+                    f"✗ 创建管理员用户失败（用户名 '{_DEFAULT_ADMIN_USERNAME}' 不存在，"
+                    f"为其它唯一约束冲突，如 email 重复）: {e}"
+                )
+                raise
         except Exception as e:
             logger.error(f"✗ 创建管理员用户失败: {e}")
     
@@ -4514,12 +4922,12 @@ class DatabaseInitializer:
                     SELECT c.id, c.user_id,
                            (SELECT r.item_id FROM xy_card_item_relations r
                              WHERE r.card_id = c.id ORDER BY r.id ASC LIMIT 1) AS first_item_id,
-                           (SELECT a.account_id FROM xy_group_buy_codes g
+                           (SELECT g.account_id FROM xy_group_buy_codes g
                              JOIN xy_card_item_relations r2 ON r2.item_id = g.item_id AND r2.card_id = c.id
                              WHERE g.owner_id = c.user_id
                              ORDER BY g.id ASC LIMIT 1) AS code_account_id,
                            (SELECT a2.account_id FROM xy_catalog_items i
-                             JOIN xy_accounts a2 ON a2.id = i.account_pk
+                             JOIN xy_accounts a2 ON a2.id = i.account_id
                              WHERE i.item_id = (
                                  SELECT r3.item_id FROM xy_card_item_relations r3
                                   WHERE r3.card_id = c.id ORDER BY r3.id ASC LIMIT 1
@@ -4651,11 +5059,18 @@ class DatabaseInitializer:
                     logger.info("✓ 无需回填分销秘钥")
                     return
 
-                # 预加载已有秘钥，减少唯一性冲突的数据库往返
+                # 预加载已有秘钥，减少唯一性冲突的数据库往返。
+                # 开启字段加密时库里存的是密文（随机 IV，每条都不同），必须先解密成明文，
+                # 否则与新秘钥比较恒不相等，预检形同虚设
+                from common.utils.crypto.secret_crypto import decrypt_secret
+
                 existing_result = await session.execute(
                     text("SELECT secret_key FROM xy_users WHERE secret_key IS NOT NULL AND secret_key != ''")
                 )
-                used_keys = {row[0] for row in existing_result.fetchall()}
+                used_keys: set[str] = set()
+                for row in existing_result.fetchall():
+                    plain_key = decrypt_secret(row[0])
+                    used_keys.add(plain_key if isinstance(plain_key, str) else row[0])
 
                 backfilled = 0
                 for user_id in user_ids:
@@ -4671,9 +5086,19 @@ class DatabaseInitializer:
                         continue
 
                     try:
+                        from common.utils.crypto.secret_crypto import encrypt_secret as _encrypt_secret
+
+                        stored_secret = _encrypt_secret(new_key)
                         await session.execute(
-                            text("UPDATE xy_users SET secret_key = :key WHERE id = :uid"),
-                            {"key": new_key, "uid": user_id},
+                            text(
+                                "UPDATE xy_users SET secret_key = :key, "
+                                "secret_key_hash = :hash WHERE id = :uid"
+                            ),
+                            {
+                                "key": stored_secret,
+                                "hash": secret_key_lookup_hash(new_key),
+                                "uid": user_id,
+                            },
                         )
                         used_keys.add(new_key)
                         backfilled += 1

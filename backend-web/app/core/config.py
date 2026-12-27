@@ -42,14 +42,18 @@ class BackendWebConfig(BaseConfig):
     
     # JWT配置
     # 注意：jwt_secret_key 由数据库统一托管（启动时 ensure_jwt_secret_key 自动生成/加载并写回此实例），
-    # 此处 default 仅作占位，运行期会被数据库中的值覆盖。
-    jwt_secret_key: str = Field(default="change-me", repr=False)
+    # 此处 default 留空：不内置任何可用于签名的默认密钥，初始化失败时服务会拒绝启动，
+    # 因此不存在「退回默认值继续签发」的路径。
+    jwt_secret_key: str = Field(default="", repr=False)
     jwt_algorithm: str = Field(default="HS256")
     access_token_expire_minutes: int = Field(default=1440)
     refresh_token_expire_minutes: int = Field(default=60 * 24 * 7)
     
-    # CORS配置
-    cors_origins_raw: str = Field(default="*", alias="CORS_ORIGINS")
+    # CORS配置：默认仅允许本地前端开发地址；显式设置 CORS_ORIGINS=* 仍兼容通配
+    cors_origins_raw: str = Field(
+        default="http://localhost:5173,http://127.0.0.1:5173",
+        alias="CORS_ORIGINS",
+    )
     
     # 服务间通信URL
     frontend_service_url: str = Field(
@@ -126,9 +130,10 @@ class BackendWebConfig(BaseConfig):
     @property
     def cors_origins(self) -> List[str]:
         """解析CORS配置"""
-        raw_value = self.cors_origins_raw.strip()
+        raw_value = (self.cors_origins_raw or "").strip()
         if not raw_value:
-            return ["*"]
+            # 未配置时收紧为本地前端开发地址，避免空值退化为通配
+            return ["http://localhost:5173", "http://127.0.0.1:5173"]
         if raw_value == "*":
             return ["*"]
         try:

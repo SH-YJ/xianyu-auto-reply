@@ -87,7 +87,7 @@ async def send_image(
     if not image.content_type or not image.content_type.startswith(_ALLOWED_CONTENT_PREFIX):
         return ApiResponse(success=False, message="请上传图片文件")
 
-    image_data = await image.read()
+    image_data = await image.read(_MAX_IMAGE_SIZE + 1)
     if not image_data:
         return ApiResponse(success=False, message="上传文件为空")
     if len(image_data) > _MAX_IMAGE_SIZE:

@@ -153,10 +153,30 @@ class AutoReplyService:
         self._processed_messages: Dict[str, float] = {}  # (chat_id + send_message) -> 最后回复时间
         self._processed_messages_lock = asyncio.Lock()
         self._processed_messages_max_size = 10000
+        # 默认回复 reply_once 的「检查+占位记录」互斥锁：
+        # 按 账号:会话:商品配置 维度串行化，避免并发消息在记录写入前重复回复。
+        self._reply_once_locks: Dict[str, asyncio.Lock] = {}
         self._reply_trace_var: ContextVar[Optional[Dict[str, Any]]] = ContextVar(
             f"auto_reply_trace_{cookie_id}",
             default=None,
         )
+
+    def _get_reply_once_lock(self, key: str) -> asyncio.Lock:
+        """获取 reply_once 检查+占位用的会话级互斥锁（不存在则创建）。"""
+        lock = self._reply_once_locks.get(key)
+        if lock is None:
+            # 简单清理：字典过大时移除已空闲的锁，避免长期运行内存持续增长
+            if len(self._reply_once_locks) >= 1000:
+                stale_keys = [
+                    stale_key
+                    for stale_key, stale_lock in self._reply_once_locks.items()
+                    if stale_key != key and not stale_lock.locked()
+                ]
+                for stale_key in stale_keys:
+                    self._reply_once_locks.pop(stale_key, None)
+            lock = asyncio.Lock()
+            self._reply_once_locks[key] = lock
+        return lock
     
     async def _get_account(self, session: AsyncSession) -> Optional[XYAccount]:
         """获取账号信息(带缓存)"""
@@ -839,9 +859,10 @@ class AutoReplyService:
                     if pause_manager.is_chat_paused(chat_id, self.cookie_id):
                         logger.info(f"【{self.cookie_id}】自动回复延迟结束，但检测到会话 {chat_id} 已被人工介入暂停，放弃发送回复")
                         log_payload["process_status"] = "skipped"
-                        if isinstance(reply, dict) and reply.get("_reply_mode") == "external_contact":
-                            await self._unmark_chat_processed(chat_id, send_message)
+                        await self._unmark_chat_processed(chat_id, send_message)
                         log_payload["decision_reason"] = "chat_paused_after_delay"
+                        # 已提前占位的 reply_once 记录需回滚，允许后续重试
+                        await self._rollback_default_reply_record(log_payload, chat_id)
                         return
                     
                     # 检查是否是图片发送指令
@@ -865,28 +886,6 @@ class AutoReplyService:
                         )
                         if not external_result or not external_result.get("success"):
                             await self._unmark_chat_processed(chat_id, send_message)
-                        if (
-                            external_result
-                            and external_result.get("success")
-                            and reply.get("reply_once")
-                            and chat_id
-                        ):
-                            try:
-                                async with async_session_maker() as record_session:
-                                    await self._record_user_replied(
-                                        record_session,
-                                        self.cookie_id,
-                                        chat_id,
-                                        reply.get("settings_item_id"),
-                                    )
-                                logger.info(
-                                    f"【{self.cookie_id}】记录站外联系方式默认回复: "
-                                    f"chat_id={chat_id}, item_id={reply.get('settings_item_id')}"
-                                )
-                            except Exception as record_exc:  # noqa: BLE001
-                                logger.warning(
-                                    f"【{self.cookie_id}】记录站外联系方式 reply_once 失败: {record_exc}"
-                                )
                     elif reply.startswith("__IMAGE_SEND__"):
                         # 解析图片发送指令：去掉前缀后格式为 |类型标识|image_url
                         content = reply.replace("__IMAGE_SEND__", "")
@@ -997,6 +996,17 @@ class AutoReplyService:
                     if error_messages:
                         log_payload["error_message"] = "；".join(error_messages)
                         log_payload["send_fail_reason"] = "；".join(error_messages)
+                    await self._unmark_chat_processed(chat_id, send_message)
+                    # 仅当没有任何一条发送成功时才回滚 reply_once 占位记录；
+                    # 部分片段已成功时保留占位，避免重试重复发送已成功片段。
+                    if log_payload.get("default_reply_record_id"):
+                        if any(result.get("success", False) for result in send_results):
+                            logger.warning(
+                                f"【{self.cookie_id}】默认回复部分片段发送失败但已有成功片段，"
+                                f"保留 reply_once 占位记录: chat_id={chat_id}"
+                            )
+                        else:
+                            await self._rollback_default_reply_record(log_payload, chat_id)
             elif not should_skip and log_payload.get("process_status") == "processing":
                 log_payload["process_status"] = "skipped"
                 log_payload["decision_reason"] = "no_rule_matched"
@@ -1718,9 +1728,10 @@ class AutoReplyService:
     ) -> Optional[str]:
         """调用外部 API 获取默认回复内容并处理结果。
 
-        由 get_default_reply 在持有会话级去重锁（或降级无锁）时调用：
-        - 调用失败/超时/无有效内容：返回 None，不回复，且不记录 reply_once（便于下次重试）；
-        - 调用成功：按需记录 reply_once，返回回复文本（下游按 ###### 分段发送）。
+        由 get_default_reply 在持锁（会话级互斥锁 + 分布式锁）时调用：
+        - 调用失败/超时/无有效内容：返回 None，不回复（便于下次重试）；
+        - 调用成功：立即占位记录 reply_once（发送失败/暂停时回滚），
+          再返回回复文本（下游按 ###### 分段发送）。
         """
         api_reply = await call_reply_api(
             account_id=self.cookie_id,
@@ -1743,17 +1754,17 @@ class AutoReplyService:
                 reply_trace.setdefault("context_snapshot", {})["default_reply_api_url"] = api_url
             return None
 
-        # 调用成功后再记录 reply_once
-        if settings.get("reply_once", False) and chat_id:
-            await self._record_user_replied(session, self.cookie_id, chat_id, settings_item_id)
-            logger.info(f"【{self.cookie_id}】记录默认回复(API): chat_id={chat_id}, item_id={settings_item_id}")
-
         logger.info(f"【{self.cookie_id}】使用API默认回复: {api_reply[:50]}")
         if reply_trace is not None:
             reply_trace["reply_mode"] = "text"
             reply_trace["reply_text"] = api_reply
             reply_trace["reply_segments"] = self._build_text_reply_segments(api_reply)
             reply_trace.setdefault("context_snapshot", {})["default_reply_api_url"] = api_url
+        # API 返回有效内容后立即占位记录 reply_once，避免锁释放后并发消息重复回复；
+        # 发送失败/暂停时由 handle_chat_message 回滚该记录。
+        await self._mark_default_reply_once(
+            settings, settings_item_id, chat_id, reply_trace
+        )
         return api_reply
 
     async def _get_location_chat_settings(self, session: AsyncSession) -> dict[str, str]:
@@ -1910,8 +1921,54 @@ class AutoReplyService:
                 reply_trace["default_reply_once"] = bool(settings.get("reply_once", False))
                 reply_trace.setdefault("context_snapshot", {})["default_reply_setting_item_id"] = settings_item_id
 
+            resolve_kwargs = dict(
+                session=session,
+                settings=settings,
+                settings_item_id=settings_item_id,
+                chat_id=chat_id,
+                send_user_id=send_user_id,
+                send_user_name=send_user_name,
+                send_message=send_message,
+                item_id=item_id,
+                msg_time=msg_time,
+                reply_trace=reply_trace,
+            )
             if settings.get("reply_once", False) and chat_id:
-                has_replied = await self._check_user_replied(session, self.cookie_id, chat_id, settings_item_id)
+                # reply_once 的检查+占位记录必须在互斥锁内串行完成，
+                # 否则并发消息可能在记录落库前重复回复。
+                lock = self._get_reply_once_lock(
+                    f"{self.cookie_id}:{chat_id}:{settings_item_id or ''}"
+                )
+                async with lock:
+                    return await self._resolve_default_reply(**resolve_kwargs)
+            return await self._resolve_default_reply(**resolve_kwargs)
+
+        except Exception as e:
+            logger.error(f"【{self.cookie_id}】获取默认回复失败: {e}")
+            return None
+
+    async def _resolve_default_reply(
+        self,
+        session: AsyncSession,
+        settings: dict,
+        settings_item_id: Optional[str],
+        chat_id: str,
+        send_user_id: str,
+        send_user_name: str,
+        send_message: str,
+        item_id: Optional[str],
+        msg_time: str,
+        reply_trace: Optional[dict],
+    ) -> Optional[Any]:
+        """在 reply_once 互斥锁保护下完成剩余判断与回复生成。"""
+        try:
+            if settings.get("reply_once", False) and chat_id:
+                # 使用独立短会话检查，避免污染 get_reply 的共享 session（rollback 会使
+                # self._account 等 ORM 缓存对象过期，破坏后续 AI/关键词/站外回复）。
+                async with async_session_maker() as check_session:
+                    has_replied = await self._check_user_replied(
+                        check_session, self.cookie_id, chat_id, settings_item_id
+                    )
                 if has_replied:
                     logger.info(f"【{self.cookie_id}】chat_id {chat_id} 已使用过默认回复,跳过(只回复一次)")
                     if reply_trace is not None:
@@ -1924,7 +1981,7 @@ class AutoReplyService:
             reply_image = settings.get("reply_image", "")
 
             if reply_type == "external_contact":
-                return await self._do_external_contact_default_reply(
+                external_reply = await self._do_external_contact_default_reply(
                     session=session,
                     settings=settings,
                     settings_item_id=settings_item_id,
@@ -1932,6 +1989,11 @@ class AutoReplyService:
                     send_user_id=send_user_id,
                     reply_trace=reply_trace,
                 )
+                if external_reply is not None:
+                    await self._mark_default_reply_once(
+                        settings, settings_item_id, chat_id, reply_trace
+                    )
+                return external_reply
 
             # API 类型：调用外部接口获取回复内容，失败则不回复
             if reply_type == "api":
@@ -1997,11 +2059,14 @@ class AutoReplyService:
                                 msg_time=msg_time,
                                 reply_trace=reply_trace,
                             )
-                        # 持锁后重新核对 reply_once：前一条同会话消息可能刚已回复并记录
+                        # 持锁后重新核对 reply_once：前一条同会话消息可能刚已回复并记录；
+                        # 使用独立短会话，确保能看到其它进程刚提交的占位记录且不影响共享 session。
                         if settings.get("reply_once", False):
-                            if await self._check_user_replied(
-                                session, self.cookie_id, chat_id, settings_item_id
-                            ):
+                            async with async_session_maker() as check_session:
+                                has_replied = await self._check_user_replied(
+                                    check_session, self.cookie_id, chat_id, settings_item_id
+                                )
+                            if has_replied:
                                 logger.info(
                                     f"【{self.cookie_id}】chat_id {chat_id} 已使用过默认回复,"
                                     f"跳过(只回复一次)"
@@ -2060,10 +2125,6 @@ class AutoReplyService:
                         if reply_trace is not None:
                             reply_trace.setdefault("context_snapshot", {})["default_reply_format_error"] = str(e)
 
-                if settings.get("reply_once", False) and chat_id:
-                    await self._record_user_replied(session, self.cookie_id, chat_id, settings_item_id)
-                    logger.info(f"【{self.cookie_id}】记录默认回复: chat_id={chat_id}, item_id={settings_item_id}")
-
                 if reply_trace is not None:
                     reply_trace["reply_mode"] = "text_image" if pending_text_reply else "image"
                     reply_trace["reply_image_url"] = reply_image.strip()
@@ -2074,6 +2135,10 @@ class AutoReplyService:
                     else:
                         reply_trace["reply_segments"] = [{"mode": "image", "content": reply_image.strip(), "index": 1}]
 
+                # 图片默认回复同样在返回发送指令前占位记录 reply_once
+                await self._mark_default_reply_once(
+                    settings, settings_item_id, chat_id, reply_trace
+                )
                 if self._is_cdn_url(reply_image.strip()):
                     return f"__IMAGE_SEND__||{reply_image.strip()}"
 
@@ -2084,6 +2149,9 @@ class AutoReplyService:
                 logger.info(f"账号 {self.cookie_id} 默认回复内容为空,不进行回复")
                 return "EMPTY_REPLY"
 
+            # 格式化 try/except 与占位记录分离：格式化失败 fallback 也要占位记录，
+            # 且 _mark_default_reply_once 自身异常不能被误判为“变量替换失败”。
+            formatted = reply_content
             try:
                 formatted = reply_content.format(
                     send_user_name=send_user_name,
@@ -2091,26 +2159,21 @@ class AutoReplyService:
                     send_message=send_message,
                     item_id=item_id or "",
                 )
-
-                if settings.get("reply_once", False) and chat_id:
-                    await self._record_user_replied(session, self.cookie_id, chat_id, settings_item_id)
-                    logger.info(f"【{self.cookie_id}】记录默认回复: chat_id={chat_id}, item_id={settings_item_id}")
-
-                logger.info(f"【{self.cookie_id}】使用默认回复: {formatted}")
-                if reply_trace is not None:
-                    reply_trace["reply_mode"] = "text"
-                    reply_trace["reply_text"] = formatted
-                    reply_trace["reply_segments"] = self._build_text_reply_segments(formatted)
-                return formatted
-
             except Exception as e:
                 logger.error(f"默认回复变量替换失败: {e}")
                 if reply_trace is not None:
-                    reply_trace["reply_mode"] = "text"
-                    reply_trace["reply_text"] = reply_content
-                    reply_trace["reply_segments"] = self._build_text_reply_segments(reply_content)
                     reply_trace.setdefault("context_snapshot", {})["default_reply_format_error"] = str(e)
-                return reply_content
+
+            logger.info(f"【{self.cookie_id}】使用默认回复: {formatted}")
+            if reply_trace is not None:
+                reply_trace["reply_mode"] = "text"
+                reply_trace["reply_text"] = formatted
+                reply_trace["reply_segments"] = self._build_text_reply_segments(formatted)
+            # 文本默认回复生成后立即占位记录 reply_once
+            await self._mark_default_reply_once(
+                settings, settings_item_id, chat_id, reply_trace
+            )
+            return formatted
 
         except Exception as e:
             logger.error(f"【{self.cookie_id}】获取默认回复失败: {e}")
@@ -2205,9 +2268,15 @@ class AutoReplyService:
         result = await session.execute(stmt)
         return result.scalars().first() is not None
      
-    async def _record_user_replied(self, session: AsyncSession, account_id: str, user_id: str, item_id: Optional[str] = None) -> None:
-        """记录已回复用户
-         
+    async def _record_user_replied(
+        self,
+        session: AsyncSession,
+        account_id: str,
+        user_id: str,
+        item_id: Optional[str] = None,
+    ) -> Optional[int]:
+        """记录已回复用户，返回新建记录 ID。
+
         Args:
             session: 数据库会话
             account_id: 账号ID
@@ -2216,7 +2285,72 @@ class AutoReplyService:
         """
         record = DefaultReplyRecord(account_id=account_id, item_id=item_id, user_id=user_id)
         session.add(record)
+        await session.flush()
+        record_id = record.id
         await session.commit()
+        return record_id
+
+    async def _delete_user_replied(
+        self,
+        session: AsyncSession,
+        account_id: str,
+        user_id: str,
+        record_id: int,
+    ) -> None:
+        """按记录 ID + 账号 + 用户删除 reply_once 占位记录（不存在则忽略）。"""
+        record = await session.get(DefaultReplyRecord, record_id)
+        if (
+            record is not None
+            and record.account_id == account_id
+            and record.user_id == user_id
+        ):
+            await session.delete(record)
+            await session.commit()
+
+    async def _mark_default_reply_once(
+        self,
+        settings: dict,
+        settings_item_id: Optional[str],
+        chat_id: str,
+        reply_trace: Optional[dict],
+    ) -> Optional[int]:
+        """reply_once 场景下在生成回复后立即占位记录，避免发送前并发重复回复。
+
+        使用独立短会话写入，不依赖也不污染调用方共享 session。
+        """
+        if not (settings.get("reply_once", False) and chat_id):
+            return None
+        async with async_session_maker() as record_session:
+            record_id = await self._record_user_replied(
+                record_session, self.cookie_id, chat_id, settings_item_id
+            )
+        if reply_trace is not None and record_id is not None:
+            reply_trace["default_reply_record_id"] = record_id
+        return record_id
+
+    async def _rollback_default_reply_record(
+        self,
+        log_payload: Dict[str, Any],
+        chat_id: str,
+    ) -> None:
+        """发送失败或被暂停放弃时回滚 reply_once 占位记录，允许后续重试。"""
+        record_id = log_payload.get("default_reply_record_id")
+        if not record_id or not chat_id:
+            return
+        try:
+            async with async_session_maker() as record_session:
+                await self._delete_user_replied(
+                    record_session, self.cookie_id, chat_id, record_id
+                )
+            log_payload.pop("default_reply_record_id", None)
+            logger.info(
+                f"【{self.cookie_id}】回滚默认回复 reply_once 记录: "
+                f"chat_id={chat_id}, record_id={record_id}"
+            )
+        except Exception as rollback_exc:  # noqa: BLE001
+            logger.warning(
+                f"【{self.cookie_id}】回滚默认回复 reply_once 记录失败: {rollback_exc}"
+            )
 
     @staticmethod
     def _build_stock_text(metadata: Any) -> str:

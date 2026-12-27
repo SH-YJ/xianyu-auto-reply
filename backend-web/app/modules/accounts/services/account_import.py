@@ -308,6 +308,14 @@ class AccountImportService:
 
     async def _import_ai_settings(self, wb) -> None:
         """导入AI回复设置"""
+        from common.services.ai.ai_provider_service import (
+            AI_PROVIDER_DEFAULT_BASE_URLS,
+            DEFAULT_AI_BASE_URL,
+            get_default_ai_base_url,
+            normalize_ai_provider_type,
+        )
+        from common.services.ai.ai_url_validation import ensure_public_http_url
+
         rows = _read_sheet_rows(wb, "AI回复设置")
         if not rows:
             return
@@ -324,8 +332,53 @@ class AccountImportService:
             ai_json = _parse_json(row.get("AI回复设置JSON"))
             if not ai_json:
                 continue
+            if not isinstance(ai_json, dict):
+                logger.warning(f"账号 {account_id}: AI回复设置JSON不是对象，跳过导入")
+                self.errors.append(f"账号 {account_id}: AI回复设置格式无效，跳过导入")
+                continue
             account = accounts_by_id.get(account_id)
             if not account:
+                continue
+
+            # 导入前校验 AI 地址字段：与保存接口一致，防止通过导入绕过 SSRF 防护。
+            # 仅校验非空且非官方默认地址的值（默认地址无需 DNS 解析，避免离线导入失败）。
+            provider_type = normalize_ai_provider_type(
+                ai_json.get("provider_type"),
+                ai_json.get("base_url"),
+                ai_json.get("model_name"),
+            )
+            default_urls = {
+                str(url).rstrip("/").lower()
+                for url in (*AI_PROVIDER_DEFAULT_BASE_URLS.values(), DEFAULT_AI_BASE_URL)
+                if url
+            }
+            default_urls.add(str(get_default_ai_base_url(provider_type)).rstrip("/").lower())
+            url_error = None
+            for field_name in (
+                "base_url",
+                "provider_base_url",
+                "api_url",
+                "image_base_url",
+                "text_base_url",
+            ):
+                raw_url = ai_json.get(field_name)
+                if not isinstance(raw_url, str) or not raw_url.strip():
+                    continue
+                candidate = raw_url.strip()
+                if candidate.rstrip("/").lower() in default_urls:
+                    continue
+                try:
+                    await ensure_public_http_url(candidate, "AI接口地址")
+                except ValueError as exc:
+                    url_error = f"{field_name} {exc}"
+                    break
+            if url_error:
+                logger.warning(
+                    f"账号 {account_id}: AI回复设置地址校验未通过，跳过导入: {url_error}"
+                )
+                self.errors.append(
+                    f"账号 {account_id}: AI回复设置地址校验未通过，跳过导入: {url_error}"
+                )
                 continue
 
             metadata = account.metadata_json or {}
@@ -559,6 +612,8 @@ class AccountImportService:
 
     async def _import_default_replies(self, wb) -> None:
         """导入默认回复"""
+        from common.utils.xianyu.default_reply_api import validate_api_url
+
         rows = _read_sheet_rows(wb, "默认回复")
         if not rows:
             return
@@ -576,6 +631,17 @@ class AccountImportService:
             account_id = _parse_str(row.get("账号ID"))
             if not account_id:
                 continue
+            api_url = _parse_str(row.get("API地址"))
+            if api_url:
+                valid, err = validate_api_url(api_url)
+                if not valid:
+                    logger.warning(
+                        f"账号 {account_id}: 默认回复API地址校验未通过，跳过导入: {err}"
+                    )
+                    self.errors.append(
+                        f"账号 {account_id}: 默认回复API地址校验未通过，跳过导入: {err}"
+                    )
+                    continue
             item_id = _parse_str(row.get("商品ID")) or None
             key = (account_id, item_id)
             existing = replies_by_key.get(key)
@@ -586,7 +652,7 @@ class AccountImportService:
                 existing.reply_image = _parse_str(row.get("回复图片")) or existing.reply_image
                 existing.reply_once = _parse_bool(row.get("仅回复一次"))
                 existing.reply_type = _parse_str(row.get("回复类型")) or existing.reply_type or "text"
-                existing.api_url = _parse_str(row.get("API地址")) or existing.api_url
+                existing.api_url = api_url or existing.api_url
                 api_timeout = _parse_int(row.get("API超时"))
                 if api_timeout:
                     existing.api_timeout = api_timeout
@@ -604,7 +670,7 @@ class AccountImportService:
                     reply_image=_parse_str(row.get("回复图片")) or None,
                     reply_once=_parse_bool(row.get("仅回复一次")),
                     reply_type=_parse_str(row.get("回复类型")) or "text",
-                    api_url=_parse_str(row.get("API地址")) or None,
+                    api_url=api_url or None,
                     api_timeout=_parse_int(row.get("API超时")) or 80,
                 )
                 reply.location_name = _parse_str(row.get("\u5b9a\u4f4d\u540d\u79f0")) or None
@@ -704,6 +770,8 @@ class AccountImportService:
 
     async def _import_auto_rate(self, wb) -> None:
         """导入自动评价配置"""
+        from common.services.ai.ai_url_validation import ensure_public_http_url
+
         rows = _read_sheet_rows(wb, "自动评价配置")
         if not rows:
             return
@@ -721,20 +789,34 @@ class AccountImportService:
             if not account_id:
                 continue
 
+            # 自动评价 API 地址运行时未再做公网校验，导入时同样兜底防 SSRF
+            api_url = _parse_str(row.get("API地址"))
+            if api_url:
+                try:
+                    await ensure_public_http_url(api_url, "评价API地址")
+                except ValueError as exc:
+                    logger.warning(
+                        f"账号 {account_id}: 自动评价API地址校验未通过，跳过导入: {exc}"
+                    )
+                    self.errors.append(
+                        f"账号 {account_id}: 自动评价API地址校验未通过，跳过导入: {exc}"
+                    )
+                    continue
+
             existing = rates_by_account.get(account_id)
 
             if existing:
                 existing.enabled = _parse_bool(row.get("启用"))
                 existing.rate_type = _parse_str(row.get("评价类型")) or existing.rate_type
                 existing.text_content = _parse_str(row.get("评价内容")) or existing.text_content
-                existing.api_url = _parse_str(row.get("API地址")) or existing.api_url
+                existing.api_url = api_url or existing.api_url
             else:
                 cfg = AutoRateConfig(
                     account_id=account_id,
                     enabled=_parse_bool(row.get("启用")),
                     rate_type=_parse_str(row.get("评价类型")) or "text",
                     text_content=_parse_str(row.get("评价内容")) or None,
-                    api_url=_parse_str(row.get("API地址")) or None,
+                    api_url=api_url or None,
                 )
                 self.session.add(cfg)
                 rates_by_account[account_id] = cfg

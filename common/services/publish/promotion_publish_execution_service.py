@@ -21,6 +21,7 @@ from common.services.items.item_service import ItemService
 from common.services.publish.publish_address_service import PublishAddressService
 from common.services.publish.publish_log_service import PublishLogService
 from common.services.publish.promotion_xianyu_publish_service import publish_single_item
+from common.utils.account.cookie_refresh import save_account_cookies_delta
 
 
 def _resolve_required_title_keyword(published_title: str | None) -> str | None:
@@ -162,7 +163,8 @@ async def execute_single_publish(
         )
         refreshed_cookies = result.get("cookies_str")
         if refreshed_cookies:
-            account.cookie = refreshed_cookies
+            # 只把本次变化的字段在行锁保护下合并写回数据库，内存账号对象同步为合并结果且不标记为脏
+            await save_account_cookies_delta(account, refreshed_cookies, owner_id=user_id)
     except Exception as exc:
         pub_error = exc
         logger.error(f"单品发布异常: {exc}")

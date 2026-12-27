@@ -18,6 +18,13 @@ from collections import defaultdict
 from typing import Dict, Optional, Tuple
 from loguru import logger
 
+from common.utils.account.proxy import build_proxy_connector, build_proxy_url
+from common.utils.net.safe_http import (
+    pinned_aiohttp_session,
+    read_aiohttp_limited,
+    read_aiohttp_text_limited,
+    resolve_public_target,
+)
 from common.utils.xianyu.xianyu_utils import (
     trans_cookies, generate_device_id, generate_mid
 )
@@ -258,25 +265,13 @@ class XianyuAsync:
         与"WebSocket 来源 IP"不一致触发风控（典型表现：Token 刷新被拒、
         连续失败 10 次后账号被自动禁用）。
 
+        拼接规则与其它服务共用，实现在 common.utils.account.proxy.build_proxy_url。
+
         Returns:
             形如 'http://host:port'、'socks5://user:pass@host:port' 的代理 URL；
             未配置代理时返回 None（调用方应走直连）。
         """
-        proxy_type = self.proxy_config.get('proxy_type', 'none')
-        if proxy_type == 'none':
-            return None
-
-        host = self.proxy_config.get('proxy_host')
-        port = self.proxy_config.get('proxy_port')
-        user = self.proxy_config.get('proxy_user')
-        password = self.proxy_config.get('proxy_pass')
-
-        if not host or not port:
-            return None
-
-        if user and password:
-            return f"{proxy_type}://{user}:{password}@{host}:{port}"
-        return f"{proxy_type}://{host}:{port}"
+        return build_proxy_url(self.proxy_config)
 
     async def _load_system_proxy_settings(self) -> Optional[dict]:
         """读取系统级代理设置（xy_system_settings 表）
@@ -345,15 +340,16 @@ class XianyuAsync:
 
         try:
             import aiohttp
-            from common.utils.net.shared_http import shared_aiohttp_session
-            async with shared_aiohttp_session() as session:
-                async with session.get(api_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+            # 代理 API 地址来自系统配置：解析并固定到公网 IP（防 SSRF / DNS 重绑定）
+            target = await resolve_public_target(api_url, "代理API地址")
+            async with pinned_aiohttp_session(target) as session:
+                async with session.get(api_url, timeout=aiohttp.ClientTimeout(total=10), allow_redirects=False) as resp:
                     if resp.status != 200:
                         logger.warning(
                             f"【{self.cookie_id}】代理 API 返回状态码 {resp.status}，本次直连"
                         )
                         return _cache_result(None)
-                    text = (await resp.text() or '').strip()
+                    text = (await read_aiohttp_text_limited(resp, 64 * 1024) or '').strip()
 
             if not text:
                 logger.warning(f"【{self.cookie_id}】代理 API 返回内容为空，本次直连")
@@ -440,44 +436,13 @@ class XianyuAsync:
 
         统一所有 aiohttp 出站（含 Token 刷新、订单查询等）走同一代理，
         避免与 WebSocket 出站 IP 不一致触发闲鱼风控。
+
+        构造规则与其它服务共用，实现在 common.utils.account.proxy.build_proxy_connector。
         """
-        proxy_type = self.proxy_config.get('proxy_type', 'none')
-        if proxy_type == 'none':
-            return aiohttp.TCPConnector(limit=100, limit_per_host=30)
-
-        host = self.proxy_config.get('proxy_host')
-        port = self.proxy_config.get('proxy_port')
-        if not host or not port:
-            return aiohttp.TCPConnector(limit=100, limit_per_host=30)
-
-        try:
-            from aiohttp_socks import ProxyConnector, ProxyType
-            if proxy_type == 'socks5':
-                socks_type = ProxyType.SOCKS5
-            elif proxy_type == 'socks4':
-                socks_type = ProxyType.SOCKS4
-            elif proxy_type in ('http', 'https'):
-                socks_type = ProxyType.HTTP
-            else:
-                logger.warning(f"【{self.cookie_id}】未知代理类型: {proxy_type}，回退直连")
-                return aiohttp.TCPConnector(limit=100, limit_per_host=30)
-
-            connector = ProxyConnector(
-                proxy_type=socks_type,
-                host=host,
-                port=port,
-                username=self.proxy_config.get('proxy_user') or None,
-                password=self.proxy_config.get('proxy_pass') or None,
-                rdns=True,
-            )
-            logger.info(f"【{self.cookie_id}】HTTP Session 走代理: {proxy_type}://{host}:{port}")
+        connector = build_proxy_connector(self.proxy_config, account_id=self.cookie_id)
+        if connector is not None:
             return connector
-        except ImportError:
-            logger.error(f"【{self.cookie_id}】aiohttp-socks 未安装，HTTP 代理无法生效，回退直连")
-            return aiohttp.TCPConnector(limit=100, limit_per_host=30)
-        except Exception as e:
-            logger.error(f"【{self.cookie_id}】构造代理 connector 失败: {e}，回退直连")
-            return aiohttp.TCPConnector(limit=100, limit_per_host=30)
+        return aiohttp.TCPConnector(limit=100, limit_per_host=30)
 
     async def create_session(self):
         """创建aiohttp session（按当前 proxy_config 接入代理）"""
@@ -500,6 +465,10 @@ class XianyuAsync:
             await self.session.close()
             self.session = None
     
+    @property
+    def cookie_token_manager(self):
+        return self._cookie_token_manager
+
     async def refresh_token(self, captcha_retry_count: int = 0):
         """
         刷新token（委托给CookieTokenManager处理，包含滑块验证逻辑）
@@ -1949,8 +1918,10 @@ class XianyuAsync:
             
             logger.info(f"[{msg_time}] 【{self.cookie_id}】收到评价请求，订单ID: {order_id}，商品ID: {item_id}，开始自动评价，内容: {feedback[:30]}...")
             
-            # 调用评价服务（传入account_id支持令牌过期自动刷新Cookie）
-            rate_service = RateService(self.cookies_str, account_id=self.cookie_id)
+            # 调用评价服务（传入account_id支持令牌过期自动刷新Cookie；传入代理配置与长连接同一出口 IP）
+            rate_service = RateService(
+                self.cookies_str, account_id=self.cookie_id, proxy_config=self.proxy_config
+            )
             result = await rate_service.rate_buyer(order_id, feedback=feedback)
             
             if result.get('success'):
@@ -2189,7 +2160,7 @@ class XianyuAsync:
                             async with http_session.get(full_image_url, timeout=aiohttp.ClientTimeout(total=30)) as response:
                                 if response.status == 200:
                                     # 下载图片到临时文件
-                                    image_data = await response.read()
+                                    image_data = await read_aiohttp_limited(response, 10 * 1024 * 1024)
                                     
                                     # 获取文件扩展名
                                     ext = os.path.splitext(image_url)[1] or '.png'
@@ -2861,10 +2832,14 @@ class XianyuAsync:
                 'Referer': 'https://www.goofish.com/',
             }
             
-            async with aiohttp.ClientSession() as session:
-                async with session.get(image_url, headers=headers, timeout=aiohttp.ClientTimeout(total=10)) as response:
+            # 图片地址可能来自用户配置：解析并固定到公网 IP（防 SSRF / DNS 重绑定）
+            target = await resolve_public_target(image_url, "图片地址")
+            async with pinned_aiohttp_session(target) as session:
+                async with session.get(
+                    image_url, headers=headers, timeout=aiohttp.ClientTimeout(total=10), allow_redirects=False
+                ) as response:
                     if response.status == 200:
-                        image_data = await response.read()
+                        image_data = await read_aiohttp_limited(response, 10 * 1024 * 1024)
                         from PIL import Image
                         with Image.open(BytesIO(image_data)) as img:
                             width, height = img.size

@@ -23,6 +23,7 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from common.db.redis_client import distributed_lock
 from common.utils.xianyu.item_info_manager import extract_want_count
+from common.utils.account.cookie_refresh import save_account_cookies_delta
 from common.models.xy_account import XYAccount
 from common.models.xy_catalog_item import XYCatalogItem
 from common.models.default_reply import DefaultReply
@@ -130,9 +131,9 @@ class ItemService:
         见 common/services/account_capability_service.py），这里只是分流前的读取；
         本地未检测时 resolve 内部回退实时探测，失败或无法识别时回退为普通账号（False）。
 
-        注意：实时探测过程中 mtop 可能因令牌过期而刷新 _m_h5_tk，但 mtop_call 仅在
-        调用成功时才把新 Cookie 写回数据库。因此这里无论成败都要把 cookies_str 回填到
-        account，否则紧随其后的商品抓取仍用旧令牌，会白跑一次「令牌过期→重试」。
+        注意：实时探测过程中 mtop 可能因令牌过期而刷新 _m_h5_tk。这里把探测返回的 cookies_str
+        与账号对象当前 Cookie 比较，只把变化的字段在行锁保护下合并写回数据库，并同步内存账号对象。
+        否则紧随其后的商品抓取仍用旧令牌，会白跑一次「令牌过期→重试」。
         """
         from common.services.accounts.account_capability_service import resolve_publish_capability
 
@@ -144,7 +145,7 @@ class ItemService:
             )
             return False
 
-        self._sync_account_cookie(account, capability.get("cookies_str"))
+        await self._sync_account_cookie(account, capability.get("cookies_str"))
 
         if not capability.get("success"):
             logger.warning(
@@ -156,17 +157,19 @@ class ItemService:
         return bool(capability.get("is_fish_shop"))
 
     @staticmethod
-    def _sync_account_cookie(account: XYAccount, latest_cookie: Optional[str]) -> None:
-        """把检测/请求过程中刷新出的最新 Cookie 回填到账号对象，供后续请求复用。
+    async def _sync_account_cookie(account: XYAccount, latest_cookie: Optional[str]) -> None:
+        """把检测/请求过程中刷新出的最新 Cookie 同步到账号对象，供后续请求复用。
 
         Args:
-            account: 账号对象（ORM 实例，随本次会话提交一并持久化）。
+            account: 账号对象（ORM 实例）。
             latest_cookie: 最新 Cookie 字符串；为空或未变化时不处理。
         """
         latest = (latest_cookie or "").strip()
         if not latest or latest == (account.cookie or ""):
             return
-        account.cookie = latest
+        # 只把本次变化的字段在行锁保护下合并写回数据库；内存账号对象同步为合并结果且不标记为脏，
+        # 本会话后续提交不会把内存快照整体覆盖回数据库
+        await save_account_cookies_delta(account, latest)
         logger.info(f"账号[{account.account_id}]检测期间令牌已刷新，后续商品抓取改用新Cookie")
 
     def _resolve_account_fetch_user_id(self, account: XYAccount) -> str:

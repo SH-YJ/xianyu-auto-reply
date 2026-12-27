@@ -15,6 +15,15 @@ from common.services.captcha.slider_stealth import run_slider_verification, CAPT
 from common.services.captcha.remote_timeout import get_remote_solve_timeout
 from common.services.captcha.slider_mode import is_real_mouse_slider_mode
 from common.utils.crypto.internal_auth import build_internal_auth_headers, is_internal_api_url
+from common.utils.net.safe_http import (
+    TEXT_RESPONSE_MAX_BYTES,
+    describe_http_exception,
+    pinned_httpx_sync_client,
+    read_httpx_limited_sync,
+)
+
+# 远程过滑块服务响应体上限：正常返回仅为一小段 JSON（cookies / message）
+_REMOTE_SOLVE_RESPONSE_MAX_BYTES = TEXT_RESPONSE_MAX_BYTES
 
 
 def _has_x5sec(cookies: Optional[Dict[str, str]]) -> bool:
@@ -61,7 +70,9 @@ def _call_remote_solve(
                 'fallback'（超时或网络不可用，应回退本机逻辑）
         message: 远程接口返回的失败原因或本地解析原因
     """
-    import requests
+    import httpx
+
+    from common.utils.net.safe_http import resolve_public_target_sync
 
     payload = {
         "secret_key": remote_secret,
@@ -74,6 +85,8 @@ def _call_remote_solve(
         payload["cookies"] = cookies_str
         payload["device_id"] = device_id or ""
 
+    # 本函数在 run_browser_task 的工作线程中同步执行，使用同步 pinned 客户端
+    # （固定已校验公网 IP，避免 DNS 重绑定/内网直连），不引入事件循环阻塞。
     try:
         settings = get_settings()
         allowed_internal_bases = tuple(
@@ -89,23 +102,39 @@ def _call_remote_solve(
         token = (getattr(settings, "internal_api_token", "") or "").strip()
         if token and is_internal_api_url(remote_url, allowed_internal_bases):
             headers = build_internal_auth_headers(token)
-        resp = requests.post(
-            remote_url,
-            json=payload,
-            headers=headers,
-            # 连接 8s 内必须建立，读取给足远程求解时间；超时/连不上 → 回退本机
-            timeout=(8, get_remote_solve_timeout(browser_timeout)),
-        )
-    except requests.exceptions.RequestException as e:
-        logger.warning(f"【{user_id}】远程过滑块超时/不可用，回退本机逻辑: {e}")
+        target = resolve_public_target_sync(remote_url, "远程过滑块服务")
+        # 连接 8s 内必须建立，读取给足远程求解时间；超时/连不上 → 回退本机
+        timeout = httpx.Timeout(get_remote_solve_timeout(browser_timeout), connect=8.0)
+        with pinned_httpx_sync_client(target, timeout=timeout) as client:
+            # 不跟随重定向；响应体流式受限读取（按解压后字节计数）
+            resp = read_httpx_limited_sync(
+                client,
+                "POST",
+                remote_url,
+                json=payload,
+                headers=headers,
+                max_bytes=_REMOTE_SOLVE_RESPONSE_MAX_BYTES,
+                label="远程过滑块服务",
+            )
+            status_code = resp.status_code
+            resp_headers = resp.headers
+            data = resp.json()
+    except httpx.HTTPError as e:
+        logger.warning(f"【{user_id}】远程过滑块超时/不可用，回退本机逻辑: {describe_http_exception(e)}")
+        return "fallback", None, describe_http_exception(e)
+    except ValueError as e:
+        # 域名解析失败/指向内网、远程返回重定向（出于安全考虑不跟随）或响应体超限：
+        # 超时/网络不可用 → 回退本机；其余为远程未通过（不回退）
+        message = describe_http_exception(e)
+        if isinstance(e, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ReadError, httpx.WriteError, httpx.PoolTimeout)):
+            logger.warning(f"【{user_id}】远程过滑块超时/不可用，回退本机逻辑: {message}")
+            return "fallback", None, message
+        logger.warning(f"【{user_id}】远程过滑块响应被拒绝，判失败（不回退）: {message}")
+        return "fail", None, message
+    except OSError as e:
+        # DNS 解析底层失败（getaddrinfo 抛 gaierror 等）：网络不可用，回退本机
+        logger.warning(f"【{user_id}】远程过滑块超时/不可用，回退本机逻辑: {type(e).__name__}: {e}")
         return "fallback", None, str(e)
-
-    try:
-        data = resp.json()
-    except Exception as e:
-        # 远程有响应但响应体异常：视为远程未通过（非超时 → 不回退）
-        logger.warning(f"【{user_id}】远程过滑块响应解析失败，判失败（不回退）: {e}")
-        return "fail", None, f"远程响应解析失败: {e}"
 
     if isinstance(data, dict) and data.get("success"):
         cookies = (data.get("data") or {}).get("cookies") or {}

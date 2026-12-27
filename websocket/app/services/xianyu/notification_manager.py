@@ -537,11 +537,13 @@ class NotificationManager:
             channel_type = notification.get('channel_type')
             channel_config = notification.get('channel_config')
             
-            logger.info(f"📱 通知渠道: {channel_type}, 配置: {channel_config}")
+            config_keys = list(channel_config.keys()) if isinstance(channel_config, dict) else type(channel_config).__name__
+            logger.info(f"📱 通知渠道: {channel_type}, 配置字段: {config_keys}")
 
             try:
                 config_data = parse_notification_config(channel_config)
-                logger.info(f"📱 解析后配置: {config_data}")
+                parsed_keys = list(config_data.keys()) if isinstance(config_data, dict) else type(config_data).__name__
+                logger.info(f"📱 解析后配置字段: {parsed_keys}")
                 channel_message = render_notification_template(
                     config_data,
                     template_type,

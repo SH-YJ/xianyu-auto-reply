@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import smtplib
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -363,7 +364,9 @@ async def send_verification_code_email(
 </html>
 """
     
-    success, message = send_email_sync(
+    # SMTP 为阻塞 IO，放到线程池执行，避免阻塞事件循环
+    success, message = await asyncio.to_thread(
+        send_email_sync,
         to_email=to_email,
         subject=subject,
         content=content,
@@ -483,7 +486,9 @@ async def send_test_email(
 </html>
 """
     
-    success, message = send_email_sync(
+    # SMTP 为阻塞 IO，放到线程池执行，避免阻塞事件循环
+    success, message = await asyncio.to_thread(
+        send_email_sync,
         to_email=to_email,
         subject="邮件配置测试",
         content=content,
@@ -756,7 +761,9 @@ async def send_withdraw_notification_email(
 </html>
 """
     
-    success, message = send_email_sync(
+    # SMTP 为阻塞 IO，放到线程池执行，避免阻塞事件循环
+    success, message = await asyncio.to_thread(
+        send_email_sync,
         to_email=to_email,
         subject=f"【提现通知】用户 {username} 申请提现 ¥{amount}",
         content=content,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Awaitable, Callable, Dict, List
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
@@ -226,12 +227,12 @@ async def upload_item_default_reply_image(
         return ApiResponse(success=False, message="账号不存在")
 
     try:
-        # 保留原行为：只校验类型，不限制文件大小
+        # 前缀仅保留安全字符，限制长度，使用默认 5MB 大小校验
+        safe_prefix = re.sub(r"[^A-Za-z0-9_-]", "_", f"{cookie_id}_{item_id}")[:96]
         _, filename, _ = await save_uploaded_image(
             image,
             ITEM_REPLY_UPLOAD_DIR,
-            filename_prefix=f"{cookie_id}_{item_id}",
-            validate_size=False,
+            filename_prefix=safe_prefix,
         )
     except ImageUploadError as exc:
         return ApiResponse(success=False, message=exc.message)
@@ -302,12 +303,12 @@ async def upload_batch_default_reply_image(
         return ApiResponse(success=False, message="账号不存在")
 
     try:
-        # 保留原行为：只校验类型，不限制文件大小
+        # 前缀仅保留安全字符，限制长度，使用默认 5MB 大小校验
+        safe_prefix = re.sub(r"[^A-Za-z0-9_-]", "_", f"{cookie_id}_batch")[:96]
         _, filename, _ = await save_uploaded_image(
             image,
             ITEM_REPLY_UPLOAD_DIR,
-            filename_prefix=f"{cookie_id}_batch",
-            validate_size=False,
+            filename_prefix=safe_prefix,
         )
     except ImageUploadError as exc:
         return ApiResponse(success=False, message=exc.message)

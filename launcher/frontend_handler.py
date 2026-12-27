@@ -91,7 +91,7 @@ class FrontendHandler(http.server.SimpleHTTPRequestHandler):
             self.wfile.write(body)
 
     def _proxy_request(self, target_base: str):
-        """将请求转发到配置的后端；公开状态代理失败时返回统一中文业务响应。"""
+        """将请求转发到配置的后端；代理失败时返回统一错误响应。"""
         is_public = unquote(self.path.split("?", 1)[0]).startswith("/api/v1/public/")
         response_started = False
         try:
@@ -104,18 +104,20 @@ class FrontendHandler(http.server.SimpleHTTPRequestHandler):
                 content_length = int(self.headers.get("Content-Length", 0))
                 body = self.rfile.read(content_length) if content_length > 0 else None
             req = urllib.request.Request(target_url, data=body, method=self.command)
-            excluded = {"host", "content-length"}
+            # 所有被代理路径均剔除客户端可控的来源 IP 头（伪造会绕过限流/审计），
+            # 再统一用 socket 对端地址覆盖；公开接口额外剔除逐跳头。
+            excluded = {"host", "content-length", "x-forwarded-for", "x-real-ip"}
             if is_public:
                 excluded.update({
-                    "x-forwarded-for", "x-real-ip", "transfer-encoding", "expect",
+                    "transfer-encoding", "expect",
                     "connection", "proxy-connection", "te", "trailer", "upgrade",
                 })
             for header, value in self.headers.items():
                 if header.lower() not in excluded:
                     req.add_header(header, value)
-            if is_public:
-                req.add_header("X-Forwarded-For", self.client_address[0])
-                req.add_header("X-Real-IP", self.client_address[0])
+            client_ip = self.client_address[0]
+            req.add_header("X-Forwarded-For", client_ip)
+            req.add_header("X-Real-IP", client_ip)
             with urllib.request.urlopen(req, timeout=15 if is_public else 90) as resp:
                 # 先完整读取上游响应，读取失败时仍能返回统一 JSON。
                 response_body = resp.read()
@@ -139,5 +141,13 @@ class FrontendHandler(http.server.SimpleHTTPRequestHandler):
             })
 
     def log_message(self, format, *args):
-        """使用公共日志配置记录前端请求结果。"""
-        logger.info("前端请求：ip={} result={}", self.client_address[0], format % args)
+        """使用公共日志配置记录前端请求结果。
+
+        WebSocket 与文件下载会在 URL 查询串携带 token，日志不得记录其值：
+        查询串含 token 参数时仅记录不含查询串的路径。
+        """
+        path, _, query = (format % args).partition("?")
+        message = format % args
+        if query and "token=" in query:
+            message = path
+        logger.info("前端请求：ip={} result={}", self.client_address[0], message)

@@ -9,6 +9,7 @@ import { cn } from '@/utils/cn'
 import { initializeThemeMode, toggleThemeMode } from '@/utils/theme'
 import { getPublicAnnouncements } from '@/api/system/announcements'
 import type { Announcement } from '@/api/system/announcements'
+import { logout as apiLogout } from '@/api/auth/auth'
 
 interface TopNavbarProps {
   systemName?: string
@@ -62,7 +63,12 @@ export function TopNavbar({ systemName = '闲鱼管理系统' }: TopNavbarProps)
     setIsDark(toggleThemeMode() === 'dark')
   }
 
-  const handleLogout = () => {
+  const handleLogout = async () => {
+    try {
+      await apiLogout()
+    } catch {
+      // 服务端撤销失败（网络异常/token 已失效）也继续本地清理
+    }
     clearAuth()
     navigate('/login')
   }
@@ -172,7 +178,7 @@ export function TopNavbar({ systemName = '闲鱼管理系统' }: TopNavbarProps)
                   个人设置
                 </button>
                 <button
-                  onClick={handleLogout}
+                  onClick={() => { void handleLogout() }}
                   className={cn(
                     'w-full flex items-center gap-2 px-4 py-2 text-sm',
                     'text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20',

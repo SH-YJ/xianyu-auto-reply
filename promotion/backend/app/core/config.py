@@ -34,7 +34,8 @@ class PromotionConfig(BaseConfig):
     service_port: int = Field(default=8092, alias="PROMOTION_PORT")
 
     # JWT配置
-    # 必须通过环境变量 JWT_SECRET_KEY 配置；留空时签发/校验会直接抛错，
+    # 必须通过环境变量 JWT_SECRET_KEY（或服务目录 .env）配置；为空、命中已知弱/占位值
+    # 或短于 32 字节时，服务启动即报错退出（见 app/core/security.ensure_jwt_secret_configured），
     # 避免使用 "change-me" 这类公开默认值（可被伪造任意用户令牌）。
     jwt_secret_key: str = Field(default="", alias="JWT_SECRET_KEY", repr=False)
     jwt_algorithm: str = Field(default="HS256")
@@ -42,7 +43,12 @@ class PromotionConfig(BaseConfig):
     refresh_token_expire_minutes: int = Field(default=60 * 24 * 7)
 
     # CORS配置
-    cors_origins_raw: str = Field(default="*", alias="CORS_ORIGINS")
+    # 默认仅允许本地前端开发地址；生产环境通过 CORS_ORIGINS 显式配置实际域名，
+    # 避免默认 "*" 放任任意站点跨域访问。
+    cors_origins_raw: str = Field(
+        default="http://localhost:5173,http://127.0.0.1:5173",
+        alias="CORS_ORIGINS",
+    )
 
     # 静态文件目录
     static_dir: str = Field(default="static", alias="STATIC_DIR")
@@ -53,7 +59,7 @@ class PromotionConfig(BaseConfig):
         """解析CORS配置"""
         raw_value = self.cors_origins_raw.strip()
         if not raw_value:
-            return ["*"]
+            return ["http://localhost:5173", "http://127.0.0.1:5173"]
         if raw_value == "*":
             return ["*"]
         try:

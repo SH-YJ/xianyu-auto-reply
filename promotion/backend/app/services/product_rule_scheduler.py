@@ -12,12 +12,13 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date, datetime
+from datetime import date
 
 from loguru import logger
 from app.services._task_lease import task_lease
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from common.utils.temporal.time_utils import get_beijing_now_naive
 
 AUTO_COUPON_NOTICE = "\n".join([
     "该商品仅提供淘宝优惠券，实现购物优惠，非实物，请知悉！！！",
@@ -78,7 +79,8 @@ async def _execute_all_rules():
                 logger.info("没有启用的选品规则，跳过")
                 return
 
-            today = date.today()
+            # 日界线统一使用北京时间，避免服务器本地时区导致跨天统计偏移
+            today = get_beijing_now_naive().date()
             for rule in rules:
                 try:
                     await _execute_single_rule(session, rule, today)
@@ -115,7 +117,7 @@ async def manual_execute_rule(rule_id: int, user_id: int) -> dict:
         if not rule:
             return {"success": False, "message": "规则不存在或无权限"}
 
-        today = date.today()
+        today = get_beijing_now_naive().date()
         try:
             added = await _execute_single_rule(session, rule, today, force=True)
             return {"success": True, "message": f"手动执行完成，新增{added}条素材"}
@@ -243,7 +245,7 @@ async def _execute_single_rule(session: AsyncSession, rule, today: date, force: 
     # 更新规则状态
     rule.today_count = (rule.today_count or 0) + added
     rule.total_selected_count = (rule.total_selected_count or 0) + added
-    rule.last_run_at = datetime.now()
+    rule.last_run_at = get_beijing_now_naive()
     rule.last_run_date = today
     await session.commit()
 

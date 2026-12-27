@@ -4,7 +4,7 @@ from pathlib import Path
 from fastapi import APIRouter, File, UploadFile, Depends
 from loguru import logger
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_active_user
 from common.models.user import User
 from common.schemas.common import ApiResponse
 from common.utils.media.image_utils import image_manager
@@ -15,7 +15,7 @@ router = APIRouter(tags=["upload"])
 @router.post("/upload-image", response_model=ApiResponse)
 async def upload_image(
     image: UploadFile = File(...),
-    current_user: User = Depends(get_current_user)
+    current_user: User = Depends(get_current_active_user)
 ):
     """上传图片（用于卡券等功能）"""
     try:
@@ -29,8 +29,14 @@ async def upload_image(
                 message="请上传图片文件"
             )
 
-        # 读取图片数据
-        image_data = await image.read()
+        # 读取图片数据（最多多读 1 字节用于判断是否超过 5MB）
+        max_size = 5 * 1024 * 1024
+        image_data = await image.read(max_size + 1)
+        if len(image_data) > max_size:
+            return ApiResponse(
+                success=False,
+                message="图片大小不能超过5MB"
+            )
         logger.info(f"读取图片数据成功，大小: {len(image_data)} bytes")
 
         # 保存图片

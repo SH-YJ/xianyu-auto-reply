@@ -39,7 +39,8 @@ else
 fi
 
 export COMPOSE_PROJECT_NAME=xianyu-auto-reply
-DC_CMD="$DC -f $COMPOSE_FILE --env-file $ENV_FILE"
+read -r -a DC_BIN <<< "$DC"
+DC_CMD=("${DC_BIN[@]}" -f "$COMPOSE_FILE" --env-file "$ENV_FILE")
 
 # ========== 低内存模式检测（物理内存 <= 4GB（MemTotal） 自动开启，LOW_MEM=1 强制开启 / LOW_MEM=0 关闭） ==========
 detect_low_mem() {
@@ -58,6 +59,53 @@ echo -e "${CYAN}[信息] Compose: $DC${NC}"
 echo -e "${CYAN}[信息] 项目目录: $WORK_DIR${NC}"
 echo ""
 
+# ========== 随机密钥生成工具 ==========
+# 生成 32 位十六进制随机串（MySQL / Redis 密码 / 管理员初始密码）
+# 优先级：openssl rand → /dev/urandom → python secrets；全部不可用时报错中止，
+# 不使用基于时间戳的可预测兜底
+gen_hex_secret() {
+    local value=""
+    if command -v openssl >/dev/null 2>&1; then
+        value=$(openssl rand -hex 16 2>/dev/null || true)
+    fi
+    if [ -z "$value" ] && [ -r /dev/urandom ]; then
+        value=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \r\n' || true)
+    fi
+    if [ -z "$value" ]; then
+        if command -v python3 >/dev/null 2>&1; then
+            value=$(python3 -c "import secrets; print(secrets.token_hex(16))" 2>/dev/null || true)
+        elif command -v python >/dev/null 2>&1; then
+            value=$(python -c "import secrets; print(secrets.token_hex(16))" 2>/dev/null || true)
+        fi
+    fi
+    printf '%s' "$value"
+}
+
+# 生成 Fernet 兼容密钥（44 位 urlsafe base64，对应 32 字节随机数）
+gen_fernet_key() {
+    local value=""
+    if command -v python3 >/dev/null 2>&1; then
+        value=$(python3 -c "import base64,os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())" 2>/dev/null || true)
+    fi
+    if [ -z "$value" ] && command -v openssl >/dev/null 2>&1; then
+        value=$(openssl rand -base64 32 2>/dev/null | tr '+/' '-_' | tr -d '\n' || true)
+    fi
+    if [ -z "$value" ] && [ -r /dev/urandom ]; then
+        value=$(head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '\r\n' || true)
+    fi
+    value=$(printf '%s' "$value" | tr -d '\r\n' || true)
+    printf '%s' "$value"
+}
+
+ensure_secret_section() {
+    local name="$1"
+    local value="$2"
+    if [ -z "$value" ]; then
+        echo -e "${RED}错误: 无法生成随机的 ${name}，请安装 openssl 或确保 /dev/urandom 可读${NC}"
+        exit 1
+    fi
+}
+
 # ========== 生成 .env 配置文件 ==========
 if [ ! -f "$ENV_FILE" ]; then
     p_maxconn=4000 p_captcha=3 p_redis=800
@@ -66,17 +114,40 @@ if [ ! -f "$ENV_FILE" ]; then
         p_maxconn=200; p_captcha=1; p_redis=200; p_redis_aof=no
     fi
     echo -e "${YELLOW}[提示] 首次部署，生成默认配置文件 .env${NC}"
-    cat > "$ENV_FILE" << ENVEOF
+    MYSQL_ROOT_PASSWORD=$(gen_hex_secret || true)
+    MYSQL_PASSWORD=$(gen_hex_secret || true)
+    REDIS_PASSWORD=$(gen_hex_secret || true)
+    SECRET_ENCRYPTION_KEY=$(gen_fernet_key || true)
+    ADMIN_INITIAL_PASSWORD=$(gen_hex_secret || true)
+    ensure_secret_section "MYSQL_ROOT_PASSWORD" "$MYSQL_ROOT_PASSWORD"
+    ensure_secret_section "MYSQL_PASSWORD" "$MYSQL_PASSWORD"
+    ensure_secret_section "REDIS_PASSWORD" "$REDIS_PASSWORD"
+    ensure_secret_section "SECRET_ENCRYPTION_KEY" "$SECRET_ENCRYPTION_KEY"
+    ensure_secret_section "ADMIN_INITIAL_PASSWORD" "$ADMIN_INITIAL_PASSWORD"
+    if [ "${#SECRET_ENCRYPTION_KEY}" -ne 44 ]; then
+        echo -e "${RED}错误: 生成的 SECRET_ENCRYPTION_KEY 格式无效（应为 44 位 urlsafe base64）${NC}"
+        exit 1
+    fi
+    # .env 含数据库/Redis 密码、加密主密钥与管理员初始密码，写入前收紧 umask
+    ( umask 077; cat > "$ENV_FILE" << ENVEOF
 # ==========================================
 # 闲鱼自动回复系统 - 环境变量配置
 # ==========================================
 
 # MySQL数据库配置（Docker内置，自动创建）
-MYSQL_ROOT_PASSWORD=xianyu@2026
+# 以下密码为首次部署随机生成，请妥善备份本文件
+MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD}
 MYSQL_DATABASE=xianyu_data
 MYSQL_USER=xianyu
-MYSQL_PASSWORD=xianyu@2026
+MYSQL_PASSWORD=${MYSQL_PASSWORD}
 MYSQL_MAX_CONNECTIONS=${p_maxconn}
+
+# 敏感字段加密主密钥（Fernet，44 位 urlsafe base64；用于加密闲鱼 Cookie / 登录密码 / 代理密码 / 分销秘钥 / AI密钥）
+# 重要：务必妥善备份 SECRET_ENCRYPTION_KEY！丢失或更换将无法解密已加密的凭证（需逐个重新登录闲鱼账号）
+SECRET_ENCRYPTION_KEY=${SECRET_ENCRYPTION_KEY}
+
+# 首次创建管理员（admin）时的初始密码；登录后请立即修改并清理本行
+ADMIN_INITIAL_PASSWORD=${ADMIN_INITIAL_PASSWORD}
 
 # 数据库连接池配置（三个服务峰值合计 2640，低于 MySQL 最大连接数并预留管理连接）
 BACKEND_DB_POOL_SIZE=40
@@ -92,7 +163,7 @@ DB_POOL_USE_LIFO=true
 DB_CONNECT_TIMEOUT=10
 
 # Redis缓存配置（Docker内置）
-REDIS_PASSWORD=xianyu@2026
+REDIS_PASSWORD=${REDIS_PASSWORD}
 REDIS_DB=0
 REDIS_POOL_SIZE=${p_redis}
 REDIS_SOCKET_TIMEOUT=5
@@ -108,6 +179,10 @@ REDIS_STARTUP_RETRY_BASE_DELAY=1
 REDIS_STARTUP_RETRY_CAP_DELAY=10
 
 # 说明：JWT 密钥由数据库统一托管（首次启动自动生成并持久化），无需在此配置
+
+# CORS 允许来源（逗号分隔；生产经 Nginx 同源代理无需跨域，默认留空即可；
+# 仅在前后端不同源部署时按需设置，例如：https://your-domain.com）
+CORS_ORIGINS=
 
 # 端口配置
 FRONTEND_PORT=9000
@@ -154,7 +229,8 @@ CAPTCHA_DRISSIONPAGE_HEADLESS=true
 # 分销卡券上游服务基址（「分销卡券」页面提货 + 个人设置一键创建对接卡密秘钥共用此基址）
 CARD_DOCK_BASE_URL=http://backend.zhinianboke.com
 # 个人设置「对接卡密秘钥」一键创建密钥的鉴权 key（基址复用 CARD_DOCK_BASE_URL）
-EXTERNAL_API_KEY=zhinian_bk
+# 请填入你在上游卡券系统获得的鉴权 key（不要使用公开仓库中的示例值）
+EXTERNAL_API_KEY=
 # 外部系统调用 POST /api/v1/messages/send 的 API 密钥（内部接口令牌，与闲鱼官方接口无关）
 # 留空 = 禁用该接口。配置后请使用足够长的随机串，例如：openssl rand -hex 32
 API_SECRET_KEY=
@@ -172,9 +248,35 @@ ENABLE_REMOTE_ANNOUNCEMENTS=true
 # 是否启用远程官方弹窗公告合并展示（官方服务器自身部署建议设为 false）
 ENABLE_REMOTE_POPUP_ANNOUNCEMENTS=true
 ENVEOF
+    )
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
     echo -e "${GREEN}✓ 已生成 .env 文件${NC}"
     echo -e "${YELLOW}[提示] 如需修改配置（如端口等），请编辑 $ENV_FILE 后重新运行${NC}"
     echo ""
+fi
+
+# 存量 .env 升级兼容：compose 模板对 ADMIN_INITIAL_PASSWORD / SECRET_ENCRYPTION_KEY 是必填（:?），
+# 旧版本生成的 .env 可能没有这两行；缺失时自动生成追加，避免部署被 compose 校验硬阻断。
+# 已有行不动（绝不覆盖用户已配置的密钥）。
+if ! grep -qE '^ADMIN_INITIAL_PASSWORD=' "$ENV_FILE" 2>/dev/null; then
+    _gen_admin_pwd=$(gen_hex_secret || true)
+    if [ -z "$_gen_admin_pwd" ]; then
+        echo -e "${RED}错误: 无法生成 ADMIN_INITIAL_PASSWORD（需 openssl、/dev/urandom 或 python3 之一可用），部署中止${NC}"
+        exit 1
+    fi
+    printf 'ADMIN_INITIAL_PASSWORD=%s\n' "$_gen_admin_pwd" >> "$ENV_FILE"
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
+    echo -e "${YELLOW}[提示] 已为存量 .env 追加随机 ADMIN_INITIAL_PASSWORD（仅首次创建 admin 时生效）${NC}"
+fi
+if ! grep -qE '^SECRET_ENCRYPTION_KEY=' "$ENV_FILE" 2>/dev/null; then
+    _gen_enc_key=$(gen_fernet_key || true)
+    if [ -z "$_gen_enc_key" ] || [ "${#_gen_enc_key}" -ne 44 ]; then
+        echo -e "${RED}错误: 无法生成 SECRET_ENCRYPTION_KEY（44 位 urlsafe base64），部署中止${NC}"
+        exit 1
+    fi
+    printf 'SECRET_ENCRYPTION_KEY=%s\n' "$_gen_enc_key" >> "$ENV_FILE"
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
+    echo -e "${YELLOW}[提示] 已为存量 .env 追加随机 SECRET_ENCRYPTION_KEY（升级前若有明文数据，本次启动不会回溯加密；务必备份该密钥）${NC}"
 fi
 
 # ========== 生成 docker-compose.deploy.yml（远程镜像版） ==========
@@ -198,10 +300,10 @@ services:
         max-size: "50m"
         max-file: "5"
     environment:
-      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:-xianyu@2026}
+      - MYSQL_ROOT_PASSWORD=${MYSQL_ROOT_PASSWORD:?请在.env中设置MYSQL_ROOT_PASSWORD}
       - MYSQL_DATABASE=${MYSQL_DATABASE:-xianyu_data}
       - MYSQL_USER=${MYSQL_USER:-xianyu}
-      - MYSQL_PASSWORD=${MYSQL_PASSWORD:-xianyu@2026}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?请在.env中设置MYSQL_PASSWORD}
       - TZ=Asia/Shanghai
     command:
       - --character-set-server=utf8mb4
@@ -225,7 +327,7 @@ services:
     networks:
       - xianyu-network
     healthcheck:
-      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:-xianyu@2026}"]
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-u", "root", "-p${MYSQL_ROOT_PASSWORD:?请在.env中设置MYSQL_ROOT_PASSWORD}"]
       interval: 10s
       timeout: 5s
       retries: 10
@@ -243,7 +345,7 @@ services:
         max-file: "5"
     command: >
       redis-server
-      --requirepass ${REDIS_PASSWORD:-xianyu@2026}
+      --requirepass ${REDIS_PASSWORD:?请在.env中设置REDIS_PASSWORD}
       --maxmemory ${REDIS_MAXMEMORY:-128mb}
       --maxmemory-policy allkeys-lru
       --appendonly ${REDIS_APPENDONLY:-yes}
@@ -254,7 +356,7 @@ services:
     networks:
       - xianyu-network
     healthcheck:
-      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-xianyu@2026}", "ping"]
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:?请在.env中设置REDIS_PASSWORD}", "ping"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -277,8 +379,10 @@ services:
       - MYSQL_HOST=mysql
       - MYSQL_PORT=3306
       - MYSQL_USER=${MYSQL_USER:-xianyu}
-      - MYSQL_PASSWORD=${MYSQL_PASSWORD:-xianyu@2026}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?请在.env中设置MYSQL_PASSWORD}
       - MYSQL_DATABASE=${MYSQL_DATABASE:-xianyu_data}
+      - SECRET_ENCRYPTION_KEY=${SECRET_ENCRYPTION_KEY:?请在.env中设置SECRET_ENCRYPTION_KEY}
+      - ADMIN_INITIAL_PASSWORD=${ADMIN_INITIAL_PASSWORD:?请在.env中设置ADMIN_INITIAL_PASSWORD}
       - DB_POOL_SIZE=${BACKEND_DB_POOL_SIZE:-40}
       - DB_MAX_OVERFLOW=${BACKEND_DB_MAX_OVERFLOW:-20}
       - DB_POOL_TIMEOUT=${DB_POOL_TIMEOUT:-30}
@@ -288,7 +392,7 @@ services:
       - DB_CONNECT_TIMEOUT=${DB_CONNECT_TIMEOUT:-10}
       - REDIS_HOST=redis
       - REDIS_PORT=6379
-      - REDIS_PASSWORD=${REDIS_PASSWORD:-xianyu@2026}
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?请在.env中设置REDIS_PASSWORD}
       - REDIS_DB=${REDIS_DB:-0}
       - REDIS_POOL_SIZE=${REDIS_POOL_SIZE:-800}
       - REDIS_SOCKET_TIMEOUT=${REDIS_SOCKET_TIMEOUT:-5}
@@ -304,11 +408,12 @@ services:
       - REDIS_STARTUP_RETRY_CAP_DELAY=${REDIS_STARTUP_RETRY_CAP_DELAY:-10}
       - BACKEND_WEB_PORT=8089
       - HOST=0.0.0.0
+      - MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2}
       - JWT_ALGORITHM=HS256
       - ACCESS_TOKEN_EXPIRE_MINUTES=${ACCESS_TOKEN_EXPIRE_MINUTES:-1440}
       - REFRESH_TOKEN_EXPIRE_MINUTES=${REFRESH_TOKEN_EXPIRE_MINUTES:-10080}
       - INTERNAL_API_TOKEN=${INTERNAL_API_TOKEN:-}
-      - CORS_ORIGINS=*
+      - CORS_ORIGINS=${CORS_ORIGINS:-}
       - WEBSOCKET_SERVICE_URL=http://websocket:8090
       - SCHEDULER_SERVICE_URL=http://scheduler:8091
       - FRONTEND_SERVICE_URL=${FRONTEND_SERVICE_URL:-http://frontend:80}
@@ -316,7 +421,7 @@ services:
       - BACKUP_DIR=/app/backups
       - BACKEND_WEB_PUBLIC_URL=${BACKEND_WEB_PUBLIC_URL:-}
       - CARD_DOCK_BASE_URL=${CARD_DOCK_BASE_URL:-http://backend.zhinianboke.com}
-      - EXTERNAL_API_KEY=${EXTERNAL_API_KEY:-zhinian_bk}
+      - EXTERNAL_API_KEY=${EXTERNAL_API_KEY:-}
       - API_SECRET_KEY=${API_SECRET_KEY:-}
       - FRONTEND_PUBLIC_URL=${FRONTEND_PUBLIC_URL:-}
       - AUTO_START_CRAWL_JOBS=${AUTO_START_CRAWL_JOBS:-true}
@@ -365,8 +470,9 @@ services:
       - MYSQL_HOST=mysql
       - MYSQL_PORT=3306
       - MYSQL_USER=${MYSQL_USER:-xianyu}
-      - MYSQL_PASSWORD=${MYSQL_PASSWORD:-xianyu@2026}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?请在.env中设置MYSQL_PASSWORD}
       - MYSQL_DATABASE=${MYSQL_DATABASE:-xianyu_data}
+      - SECRET_ENCRYPTION_KEY=${SECRET_ENCRYPTION_KEY:?请在.env中设置SECRET_ENCRYPTION_KEY}
       - DB_POOL_SIZE=${WEBSOCKET_DB_POOL_SIZE:-40}
       - DB_MAX_OVERFLOW=${WEBSOCKET_DB_MAX_OVERFLOW:-20}
       - DB_POOL_TIMEOUT=${DB_POOL_TIMEOUT:-30}
@@ -376,7 +482,7 @@ services:
       - DB_CONNECT_TIMEOUT=${DB_CONNECT_TIMEOUT:-10}
       - REDIS_HOST=redis
       - REDIS_PORT=6379
-      - REDIS_PASSWORD=${REDIS_PASSWORD:-xianyu@2026}
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?请在.env中设置REDIS_PASSWORD}
       - REDIS_DB=${REDIS_DB:-0}
       - REDIS_POOL_SIZE=${REDIS_POOL_SIZE:-800}
       - REDIS_SOCKET_TIMEOUT=${REDIS_SOCKET_TIMEOUT:-5}
@@ -392,6 +498,7 @@ services:
       - REDIS_STARTUP_RETRY_CAP_DELAY=${REDIS_STARTUP_RETRY_CAP_DELAY:-10}
       - WEBSOCKET_PORT=8090
       - HOST=0.0.0.0
+      - MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2}
       - MAX_CAPTCHA_CONCURRENT=${MAX_CAPTCHA_CONCURRENT:-3}
       - BROWSER_HEADLESS=true
       - AUTO_START_WEBSOCKET=${AUTO_START_WEBSOCKET:-true}
@@ -444,8 +551,9 @@ services:
       - MYSQL_HOST=mysql
       - MYSQL_PORT=3306
       - MYSQL_USER=${MYSQL_USER:-xianyu}
-      - MYSQL_PASSWORD=${MYSQL_PASSWORD:-xianyu@2026}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?请在.env中设置MYSQL_PASSWORD}
       - MYSQL_DATABASE=${MYSQL_DATABASE:-xianyu_data}
+      - SECRET_ENCRYPTION_KEY=${SECRET_ENCRYPTION_KEY:?请在.env中设置SECRET_ENCRYPTION_KEY}
       - DB_POOL_SIZE=${SCHEDULER_DB_POOL_SIZE:-20}
       - DB_MAX_OVERFLOW=${SCHEDULER_DB_MAX_OVERFLOW:-10}
       - DB_POOL_TIMEOUT=${DB_POOL_TIMEOUT:-30}
@@ -455,7 +563,7 @@ services:
       - DB_CONNECT_TIMEOUT=${DB_CONNECT_TIMEOUT:-10}
       - REDIS_HOST=redis
       - REDIS_PORT=6379
-      - REDIS_PASSWORD=${REDIS_PASSWORD:-xianyu@2026}
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?请在.env中设置REDIS_PASSWORD}
       - REDIS_DB=${REDIS_DB:-0}
       - REDIS_POOL_SIZE=${REDIS_POOL_SIZE:-800}
       - REDIS_SOCKET_TIMEOUT=${REDIS_SOCKET_TIMEOUT:-5}
@@ -471,6 +579,7 @@ services:
       - REDIS_STARTUP_RETRY_CAP_DELAY=${REDIS_STARTUP_RETRY_CAP_DELAY:-10}
       - SCHEDULER_PORT=8091
       - HOST=0.0.0.0
+      - MALLOC_ARENA_MAX=${MALLOC_ARENA_MAX:-2}
       - REDELIVERY_INTERVAL=${REDELIVERY_INTERVAL:-5}
       - RATE_INTERVAL=${RATE_INTERVAL:-20}
       - WEBSOCKET_SERVICE_URL=http://websocket:8090
@@ -598,23 +707,23 @@ if [ "$LOW_MEM_ACTIVE" = "1" ]; then
 fi
 
 echo -e "${YELLOW}步骤 1/3: 拉取最新镜像（旧容器保持运行，减少停机时间）...${NC}"
-$DC_CMD pull
+"${DC_CMD[@]}" pull
 echo -e "${GREEN}✓ 镜像拉取完成${NC}"
 
 echo ""
 echo -e "${YELLOW}步骤 2/3: 停止旧容器（仅本项目）...${NC}"
-$DC_CMD down 2>/dev/null || true
+"${DC_CMD[@]}" down 2>/dev/null || true
 echo -e "${GREEN}✓ 旧容器已清理${NC}"
 
 echo ""
 echo -e "${YELLOW}步骤 3/3: 启动服务...${NC}"
-$DC_CMD up -d
+"${DC_CMD[@]}" up -d
 echo -e "${GREEN}✓ 服务已启动${NC}"
 
 echo ""
 echo "[信息] 等待服务启动..."
 sleep 15
-$DC_CMD ps
+"${DC_CMD[@]}" ps
 
 # 读取端口配置
 frontend_port=$(grep -E "^FRONTEND_PORT=" "$ENV_FILE" 2>/dev/null | cut -d '=' -f2 | tr -d '\r' || echo "9000")
@@ -639,8 +748,8 @@ echo "  WebSocket:   http://服务器IP:${websocket_port}"
 echo "  Scheduler:   http://服务器IP:${scheduler_port}"
 echo ""
 echo "常用命令："
-echo "  查看日志: $DC_CMD logs -f"
-echo "  停止服务: $DC_CMD down"
-echo "  重启服务: $DC_CMD restart"
+echo "  查看日志: ${DC_CMD[*]} logs -f"
+echo "  停止服务: ${DC_CMD[*]} down"
+echo "  重启服务: ${DC_CMD[*]} restart"
 echo "  更新版本: bash update.sh"
 echo ""

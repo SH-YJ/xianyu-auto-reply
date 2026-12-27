@@ -20,10 +20,11 @@ from loguru import logger
 
 from app.modules.publish.services.platform_category_fields import category_result, first_text
 from common.utils.account.cookie_refresh import (
-    handle_token_expired_response,
+    apply_cookie_updates_to_account,
+    extract_cookies_from_response,
     is_token_expired_error,
-    update_account_cookies_in_db,
 )
+from common.utils.account.proxy import get_account_proxy_route
 
 
 APP_KEY = "34839810"
@@ -370,9 +371,12 @@ class PlatformCategoryService:
 
         try:
             timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT_SECONDS)
+            # 账号配置了代理时走代理，与长连接保持同一出口 IP
+            proxy_route = await get_account_proxy_route(account_id, owner_id=owner_id)
             # 禁用 aiohttp 自动 CookieJar，避免它与手动 Cookie 请求头重复或覆盖账号 Cookie。
             async with aiohttp.ClientSession(
                 timeout=timeout,
+                connector=proxy_route.connector,
                 cookie_jar=aiohttp.DummyCookieJar(),
             ) as client:
                 current_cookie = cookie.replace("\n", "").replace("\r", "")
@@ -414,6 +418,7 @@ class PlatformCategoryService:
                         params=params,
                         data={"data": data_text},
                         headers=headers,
+                        proxy=proxy_route.request_proxy,
                     ) as response:
                         response_text = await response.text()
                         try:
@@ -439,20 +444,23 @@ class PlatformCategoryService:
                                 raise CategoryRecommendationError(
                                     "闲鱼账号令牌已过期，自动刷新失败，请重新登录账号"
                                 )
-                            refreshed, refreshed_cookie = handle_token_expired_response(
-                                response,
+                            response_cookies = extract_cookies_from_response(response)
+                            if not response_cookies:
+                                raise CategoryRecommendationError(
+                                    "闲鱼账号令牌已过期且接口未返回新Cookie，请重新登录账号"
+                                )
+                            # 响应 Set-Cookie 中的新字段在行锁保护下合并写回数据库，并以合并结果重试
+                            refreshed_cookie, saved = await apply_cookie_updates_to_account(
+                                account_id,
                                 current_cookie,
+                                response_cookies,
+                                owner_id=owner_id,
                             )
-                            if not refreshed or refreshed_cookie == current_cookie:
+                            if refreshed_cookie == current_cookie:
                                 raise CategoryRecommendationError(
                                     "闲鱼账号令牌已过期且接口未返回新Cookie，请重新登录账号"
                                 )
                             current_cookie = refreshed_cookie
-                            saved = await update_account_cookies_in_db(
-                                account_id,
-                                current_cookie,
-                                owner_id=owner_id,
-                            )
                             if not saved:
                                 logger.error(
                                     f"分类推荐令牌刷新Cookie写库失败: account_id={account_id}, owner_id={owner_id}"

@@ -13,7 +13,7 @@ import asyncio
 import json
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Mapping
 
 import aiohttp
 from loguru import logger
@@ -38,6 +38,11 @@ from common.services.accounts.token_api_mode import (
     normalize_token_api_mode,
 )
 from common.utils.account.cookie_refresh import is_session_expired_error
+from common.utils.account.proxy import (
+    AiohttpProxyRoute,
+    get_account_proxy_route,
+    resolve_aiohttp_proxy_route,
+)
 from common.utils.xianyu.xianyu_utils import generate_sign, trans_cookies
 
 IM_TOKEN_API_BASE_URL = "https://h5api.m.goofish.com/h5"
@@ -126,6 +131,7 @@ async def request_im_token(
     *,
     api_mode: str = DEFAULT_TOKEN_API_MODE,
     timeout_seconds: int = 30,
+    proxy_route: AiohttpProxyRoute = AiohttpProxyRoute(),
 ) -> ImTokenApiResult:
     """调用闲鱼 IM Token API。
 
@@ -134,6 +140,9 @@ async def request_im_token(
         device_id: 本次请求必须使用的 Device ID。
         api_mode: Token 获取方式（网页接口）。
         timeout_seconds: HTTP 请求总超时秒数。
+        proxy_route: 账号代理路由（socks 代理由会话 connector 承担，HTTP 代理走请求级 proxy 参数）。
+            请求携带账号 Cookie 访问闲鱼接口，配置了代理时必须与长连接走同一出口 IP；
+            默认直连，仅适用于拿不到账号信息的调用方。
 
     Returns:
         包含响应 JSON、响应 Cookie、状态码、耗时和本次接口方式的结果。
@@ -200,11 +209,12 @@ async def request_im_token(
     }
 
     started_at = time.time()
-    async with aiohttp.ClientSession() as session, session.post(
+    async with aiohttp.ClientSession(connector=proxy_route.connector) as session, session.post(
         build_im_token_api_url(normalized_mode),
         params=params,
         data={"data": data_value},
         headers=headers,
+        proxy=proxy_route.request_proxy,
         timeout=aiohttp.ClientTimeout(total=timeout_seconds),
     ) as response:
         # 风控响应的 content-type 可能不是 json，统一放开校验避免解析异常
@@ -422,6 +432,7 @@ async def request_im_token_with_fallback(
     api_mode: str = DEFAULT_TOKEN_API_MODE,
     timeout_seconds: int = 600,
     log_tag: str = "",
+    proxy_config: Mapping[str, Any] | None = None,
 ) -> ImTokenApiResult:
     """按既有接口方式调用 Token 接口，远程配置优先使用账号所属用户设置。
 
@@ -435,6 +446,9 @@ async def request_im_token_with_fallback(
         api_mode: Token 获取方式。
         timeout_seconds: HTTP 请求总超时秒数。
         log_tag: 账号标识，同时用于读取账号所属用户的远程配置和日志定位。
+        proxy_config: 可选，调用方（如 WebSocket 实例）已解析好的账号代理配置；
+            不传时按 log_tag 对应的账号从数据库读取。账号配置了代理时网页接口走代理，
+            与长连接保持同一出口 IP。
 
     Returns:
         接口响应结果，``api_mode`` 字段标明实际生效的接口方式。
@@ -461,9 +475,15 @@ async def request_im_token_with_fallback(
             remote_settings=selected_remote_settings,
         )
 
+    # 账号配置了代理时网页接口走代理，与长连接保持同一出口 IP
+    if proxy_config is not None:
+        proxy_route = resolve_aiohttp_proxy_route(proxy_config, account_id=account_id)
+    else:
+        proxy_route = await get_account_proxy_route(account_id)
     return await request_im_token(
         cookies_str,
         device_id,
         api_mode=TOKEN_API_MODE_WEB,
         timeout_seconds=timeout_seconds,
+        proxy_route=proxy_route,
     )

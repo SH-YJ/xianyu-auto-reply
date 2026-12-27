@@ -20,13 +20,20 @@ import time
 from datetime import datetime, timezone, timedelta
 from typing import Any, Dict, List, Optional
 
+import httpx
 from loguru import logger
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.db.session import async_session_maker
 from common.utils.crypto.secret_crypto import decrypt_secret
-from common.utils.net.shared_http import shared_httpx_client
+from common.utils.net.safe_http import (
+    TEXT_RESPONSE_MAX_BYTES,
+    describe_http_exception,
+    pinned_httpx_client,
+    read_httpx_limited,
+    resolve_public_target,
+)
 from common.models.xy_account import XYAccount
 from common.models.ai_chat_message import AIChatMessage
 from app.services.xianyu.resource_manager import pause_manager
@@ -53,6 +60,8 @@ AI_REPLY_BATCH_WINDOW_SECONDS = 30
 # 只有真正调用 AI 服务的请求才计数；议价固定拒绝、关键词/默认回复不占额度。
 # 超限后当天该买家不再走 AI，自动回落到默认回复链路。内存计数，重启清零。
 AI_REPLY_DAILY_LIMIT_PER_BUYER = 20
+# 视觉识别下载买家图片的最大字节数（10MB），避免恶意大图耗尽内存
+MAX_IMAGE_DOWNLOAD_BYTES = 10 * 1024 * 1024
 
 
 def _as_utc(value: datetime | None) -> datetime | None:
@@ -195,15 +204,41 @@ class AIReplyEngine:
     async def _download_image_b64(url: str) -> tuple[str, str]:
         """异步下载图片并转 base64（Gemini inline_data 需要），失败返回空串"""
         try:
-            async with shared_httpx_client() as client:
-                response = await client.get(url)
-                response.raise_for_status()
-            mime = (response.headers.get("content-type") or "image/jpeg").split(";")[0].strip()
-            if not mime.startswith("image/"):
-                mime = "image/jpeg"
-            return base64.b64encode(response.content).decode(), mime
+            # 图片 URL 来自买家消息，属于不可信输入：解析并固定到公网 IP（防 SSRF / DNS 重绑定）
+            target = await resolve_public_target(url, "图片地址")
+            async with pinned_httpx_client(
+                target, timeout=30.0, follow_redirects=False
+            ) as client:
+                async with client.stream(
+                    "GET", url, follow_redirects=False, timeout=30.0
+                ) as response:
+                    response.raise_for_status()
+                    content_type = (
+                        response.headers.get("content-type") or ""
+                    ).split(";")[0].strip().lower()
+                    if not content_type.startswith("image/"):
+                        logger.warning(
+                            f"下载图片类型不支持，跳过该图片: {url}: {content_type or 'unknown'}"
+                        )
+                        return "", ""
+                    declared = response.headers.get("content-length")
+                    if declared and declared.isdigit() and int(declared) > MAX_IMAGE_DOWNLOAD_BYTES:
+                        logger.warning(f"下载图片超过大小限制，跳过该图片: {url}")
+                        return "", ""
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in response.aiter_bytes():
+                        total += len(chunk)
+                        if total > MAX_IMAGE_DOWNLOAD_BYTES:
+                            logger.warning(f"下载图片超过大小限制，跳过该图片: {url}")
+                            return "", ""
+                        chunks.append(chunk)
+            content = b"".join(chunks)
+            if not content:
+                return "", ""
+            return base64.b64encode(content).decode(), content_type
         except Exception as e:
-            logger.warning(f"下载图片失败，跳过该图片: {url}: {e}")
+            logger.warning(f"下载图片失败，跳过该图片: {url}: {describe_http_exception(e)}")
             return "", ""
 
     @staticmethod
@@ -332,7 +367,10 @@ class AIReplyEngine:
                 )
             except BadRequestError as exc:
                 last_error = exc
-                logger.info(f"OpenAI API请求方式被拒绝，尝试下一种方式: {label}, model={settings.get('model_name')}: {exc}")
+                logger.info(
+                    f"OpenAI API请求方式被拒绝，尝试下一种方式: {label}, "
+                    f"model={settings.get('model_name')}: {describe_http_exception(exc)}"
+                )
         if last_error:
             raise last_error
         raise RuntimeError("OpenAI API请求失败")
@@ -583,63 +621,75 @@ class AIReplyEngine:
         """调用OpenAI兼容API"""
         try:
             from openai import AsyncOpenAI
-            
-            client = AsyncOpenAI(
-                api_key=settings["api_key"],
-                base_url=normalize_openai_base_url(settings["base_url"]),
-            )
-            
-            request_messages = self._attach_images_openai(self._build_openai_messages(messages))
-            response = await self._create_openai_completion_with_fallbacks(
-                client=client,
-                settings=settings,
-                messages=request_messages,
-                max_tokens=max_tokens,
-                temperature=temperature,
-            )
 
-            choice = response.choices[0]
-            message = choice.message
-            reply_text = self._normalize_text(message.content)
-            if not reply_text:
-                message_keys = []
-                try:
-                    message_data = message.model_dump()
-                    message_keys = [key for key, val in message_data.items() if val]
-                except Exception:
-                    message_keys = []
-                logger.warning(
-                    f"OpenAI API返回空内容: finish_reason={getattr(choice, 'finish_reason', None)}, message字段={message_keys}"
-                )
-                if getattr(choice, "finish_reason", None) == "length":
-                    retry_max_tokens = max(max_tokens * 2, 1024)
-                    logger.warning(
-                        f"OpenAI API输出被截断，使用 max_tokens={retry_max_tokens} 重试一次"
-                    )
-                    retry_response = await self._create_openai_completion_with_fallbacks(
+            base_url = normalize_openai_base_url(settings["base_url"])
+            target = await resolve_public_target(base_url, "AI接口地址")
+            # 不跟随重定向：跳转目标未经过公网地址校验。
+            # OpenAI SDK 内部自行发送请求，max_response_bytes 让 SDK 的非流式请求
+            # 同样受限读取响应体（超限抛 ValueError）
+            async with pinned_httpx_client(
+                target,
+                timeout=httpx.Timeout(600.0, connect=5.0),
+                follow_redirects=False,
+                max_response_bytes=TEXT_RESPONSE_MAX_BYTES,
+                label="AI接口地址",
+            ) as http_client:
+                async with AsyncOpenAI(
+                    api_key=settings["api_key"],
+                    base_url=base_url,
+                    http_client=http_client,
+                ) as client:
+                    request_messages = self._attach_images_openai(self._build_openai_messages(messages))
+                    response = await self._create_openai_completion_with_fallbacks(
                         client=client,
                         settings=settings,
                         messages=request_messages,
-                        max_tokens=retry_max_tokens,
+                        max_tokens=max_tokens,
                         temperature=temperature,
                     )
-                    retry_choice = retry_response.choices[0]
-                    retry_message = retry_choice.message
-                    reply_text = self._normalize_text(retry_message.content)
+
+                    choice = response.choices[0]
+                    message = choice.message
+                    reply_text = self._normalize_text(message.content)
                     if not reply_text:
-                        retry_keys = []
+                        message_keys = []
                         try:
-                            retry_data = retry_message.model_dump()
-                            retry_keys = [key for key, val in retry_data.items() if val]
+                            message_data = message.model_dump()
+                            message_keys = [key for key, val in message_data.items() if val]
                         except Exception:
-                            retry_keys = []
+                            message_keys = []
                         logger.warning(
-                            f"OpenAI API重试后仍返回空内容: finish_reason={getattr(retry_choice, 'finish_reason', None)}, message字段={retry_keys}"
+                            f"OpenAI API返回空内容: finish_reason={getattr(choice, 'finish_reason', None)}, message字段={message_keys}"
                         )
-            return reply_text
-            
+                        if getattr(choice, "finish_reason", None) == "length":
+                            retry_max_tokens = max(max_tokens * 2, 1024)
+                            logger.warning(
+                                f"OpenAI API输出被截断，使用 max_tokens={retry_max_tokens} 重试一次"
+                            )
+                            retry_response = await self._create_openai_completion_with_fallbacks(
+                                client=client,
+                                settings=settings,
+                                messages=request_messages,
+                                max_tokens=retry_max_tokens,
+                                temperature=temperature,
+                            )
+                            retry_choice = retry_response.choices[0]
+                            retry_message = retry_choice.message
+                            reply_text = self._normalize_text(retry_message.content)
+                            if not reply_text:
+                                retry_keys = []
+                                try:
+                                    retry_data = retry_message.model_dump()
+                                    retry_keys = [key for key, val in retry_data.items() if val]
+                                except Exception:
+                                    retry_keys = []
+                                logger.warning(
+                                    f"OpenAI API重试后仍返回空内容: finish_reason={getattr(retry_choice, 'finish_reason', None)}, message字段={retry_keys}"
+                                )
+                    return reply_text
+
         except Exception as e:
-            logger.error(f"OpenAI API调用失败: {e}")
+            logger.error(f"OpenAI API调用失败: {describe_http_exception(e)}")
             raise
     
     async def _call_dashscope_api(
@@ -652,12 +702,15 @@ class AIReplyEngine:
         """调用DashScope API"""
         try:
             base_url = settings["base_url"]
+            # 保留对用户配置 base_url 的公网校验语义
+            await resolve_public_target(base_url, "AI接口地址")
             if "/apps/" in base_url:
                 app_id = base_url.split("/apps/")[-1].split("/")[0]
             else:
                 raise ValueError("DashScope API URL中未找到app_id")
             
             url = f"https://dashscope.aliyuncs.com/api/v1/apps/{app_id}/completion"
+            target = await resolve_public_target(url, "AI接口地址")
 
             system_content = ""
             user_content = ""
@@ -687,8 +740,14 @@ class AIReplyEngine:
                 "Content-Type": "application/json",
             }
             
-            async with shared_httpx_client() as client:
-                response = await client.post(url, headers=headers, json=data)
+            async with pinned_httpx_client(
+                target, timeout=30.0, follow_redirects=False
+            ) as client:
+                # 流式读取并限制响应体大小，不跟随重定向（重定向 / 超限抛 ValueError）
+                response = await read_httpx_limited(
+                    client, "POST", url, headers=headers, json=data,
+                    max_bytes=TEXT_RESPONSE_MAX_BYTES, label="AI接口地址",
+                )
                 response.raise_for_status()
                 result = response.json()
             
@@ -701,7 +760,7 @@ class AIReplyEngine:
                 raise Exception(f"DashScope API响应格式错误: {result}")
                 
         except Exception as e:
-            logger.error(f"DashScope API调用失败: {e}")
+            logger.error(f"DashScope API调用失败: {describe_http_exception(e)}")
             raise
     
     async def _call_gemini_api(
@@ -718,6 +777,7 @@ class AIReplyEngine:
             base_url = settings.get("base_url", "")
             
             url = build_gemini_url(base_url, f"/models/{model_name}:generateContent")
+            target = await resolve_public_target(url, "AI接口地址")
 
             system_instruction = ""
             user_text_parts: List[str] = []
@@ -757,10 +817,17 @@ class AIReplyEngine:
                     "parts": [{"text": system_instruction}]
                 }
             
-            headers = {"Content-Type": "application/json"}
+            # 密钥走请求头，不放进 URL 查询串（避免随完整 URL 进入日志）
+            headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
             
-            async with shared_httpx_client() as client:
-                response = await client.post(url, headers=headers, params={"key": api_key}, json=payload)
+            async with pinned_httpx_client(
+                target, timeout=30.0, follow_redirects=False
+            ) as client:
+                # 流式读取并限制响应体大小，不跟随重定向（重定向 / 超限抛 ValueError）
+                response = await read_httpx_limited(
+                    client, "POST", url, headers=headers, json=payload,
+                    max_bytes=TEXT_RESPONSE_MAX_BYTES, label="AI接口地址",
+                )
                 response.raise_for_status()
                 result = response.json()
             
@@ -771,7 +838,7 @@ class AIReplyEngine:
             return normalized_reply
             
         except Exception as e:
-            logger.error(f"Gemini API调用失败: {e}")
+            logger.error(f"Gemini API调用失败: {describe_http_exception(e)}")
             raise
     
     async def _call_anthropic_api(
@@ -788,6 +855,7 @@ class AIReplyEngine:
             base_url = settings.get("base_url", "")
             
             url = build_anthropic_url(base_url, "/messages")
+            target = await resolve_public_target(url, "AI接口地址")
             
             system_content = ""
             user_messages: List[Dict[str, Any]] = []
@@ -824,8 +892,14 @@ class AIReplyEngine:
                 "Content-Type": "application/json",
             }
             
-            async with shared_httpx_client() as client:
-                response = await client.post(url, headers=headers, json=payload)
+            async with pinned_httpx_client(
+                target, timeout=30.0, follow_redirects=False
+            ) as client:
+                # 流式读取并限制响应体大小，不跟随重定向（重定向 / 超限抛 ValueError）
+                response = await read_httpx_limited(
+                    client, "POST", url, headers=headers, json=payload,
+                    max_bytes=TEXT_RESPONSE_MAX_BYTES, label="AI接口地址",
+                )
                 response.raise_for_status()
                 result = response.json()
             
@@ -839,7 +913,7 @@ class AIReplyEngine:
             raise RuntimeError(f"Anthropic API响应格式错误: {result}")
             
         except Exception as e:
-            logger.error(f"Anthropic API调用失败: {e}")
+            logger.error(f"Anthropic API调用失败: {describe_http_exception(e)}")
             raise
 
     async def generate_reply(
@@ -1157,7 +1231,8 @@ class AIReplyEngine:
                 return reply
                 
         except Exception as e:
-            logger.error(f"【{cookie_id}】AI回复生成失败: {type(e).__name__}: {e}")
+            # HTTP 客户端异常只记录类型、状态码与去掉查询串的地址（避免密钥随 URL 进入日志）
+            logger.error(f"【{cookie_id}】AI回复生成失败: {describe_http_exception(e)}")
             return None
     
     async def _save_ai_message_with_retry(

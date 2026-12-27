@@ -25,6 +25,16 @@ import { ItemCardRelationModal } from '@/components/card-relation/ItemCardRelati
 
 const PAGE_SIZE = 20;
 
+/** 按 item_id 去重（保留首次出现）：后端可能返回同 item_id 不同 DB id 的重复行 */
+function dedupeByItemId(list: XianyuItem[]): XianyuItem[] {
+  const seen = new Set<string>();
+  return list.filter((item) => {
+    if (seen.has(item.item_id)) return false;
+    seen.add(item.item_id);
+    return true;
+  });
+}
+
 export default function ItemsScreen() {
   const scheme = useColorScheme();
   const c = colors[scheme === 'dark' ? 'dark' : 'light'];
@@ -66,30 +76,32 @@ export default function ItemsScreen() {
 
       if (append) {
         setLoadingMore(true);
-      } else if (opts?.fromPage == null) {
-        setRefreshing(true);
+      } else {
+        setLoadingMore(false);
+        if (opts?.fromPage == null) {
+          setRefreshing(true);
+        }
       }
       setError(null);
       try {
         const res = await getXianyuItems(targetPage, PAGE_SIZE, accountId || undefined);
         if (seq !== reqSeqRef.current) return; // 已被后续请求覆盖
         console.log('[ITEMS] API返回', res.items.length, '条, item_ids:', res.items.map(i => i.item_id));
-        setItems((prev) => {
-          // 去重：按 item_id（后端可能返回同 item_id 不同 DB id 的重复行）
-          const seen = new Set(prev.map((i) => i.item_id));
-          const newItems = res.items.filter((i) => {
-            if (seen.has(i.item_id)) return false;
-            seen.add(i.item_id);
-            return true;
+        if (append) {
+          setItems((prev) => {
+            // 去重：按 item_id（后端可能返回同 item_id 不同 DB id 的重复行）
+            const seen = new Set(prev.map((i) => i.item_id));
+            const newItems = res.items.filter((i) => {
+              if (seen.has(i.item_id)) return false;
+              seen.add(i.item_id);
+              return true;
+            });
+            console.log('[ITEMS] 去重后', newItems.length, '条');
+            return [...prev, ...newItems];
           });
-          console.log('[ITEMS] 去重后', newItems.length, '条');
-          return append ? [...prev, ...newItems] : newItems;
-        });
-        // total 也按去重后的数量修正
-        setItems((cur) => {
-          setTotal(cur.length);
-          return cur;
-        });
+        } else {
+          setItems(dedupeByItemId(res.items));
+        }
         setPage(res.page);
         setTotalPages(res.total_pages);
         setTotal(res.total);

@@ -108,6 +108,7 @@ async def execute_rules(
     log_prefix: str = "",
     account_pk: int | None = None,
     owner_id: int | None = None,
+    proxy_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """执行禁止发货规则引擎
 
@@ -123,6 +124,8 @@ async def execute_rules(
         log_prefix: 日志前缀
         account_pk: 账号主键
         owner_id: 所属用户ID
+        proxy_config: 卖家账号当前生效的代理配置（可选）；规则内携带卖家 Cookie 调用闲鱼接口时
+            据此走代理，与长连接保持同一出口 IP
 
     Returns:
         {
@@ -186,6 +189,7 @@ async def execute_rules(
             rule_config=rule_cfg.get("config") or {},
             account_pk=account_pk,
             owner_id=owner_id,
+            proxy_config=proxy_config,
         )
 
         try:

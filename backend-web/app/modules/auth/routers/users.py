@@ -1,3 +1,4 @@
+import asyncio
 import secrets
 import string
 
@@ -7,11 +8,15 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api import deps
-from app.core.security import get_password_hash, verify_password
+from app.core.security import get_password_hash
+from app.modules.auth.services.auth import clear_login_lock, verify_password_async
 from common.models.user import User
 from common.schemas.common import ApiResponse
 from common.schemas.user import UserPublic, UserUpdate
-from common.utils.crypto.security import generate_secret_key as _generate_secret_key
+from common.utils.crypto.security import (
+    generate_secret_key as _generate_secret_key,
+    validate_password_strength,
+)
 from app.modules.payments.services.recharge import RechargeService
 from app.modules.auth.services.user import UserService
 
@@ -69,18 +74,26 @@ async def change_password(
     payload: ChangePasswordRequest,
     current_user: User = Depends(deps.get_current_active_user),
     user_service: UserService = Depends(deps.get_user_service),
+    session: AsyncSession = Depends(deps.get_db_session),
 ) -> ApiResponse:
     """修改当前用户密码"""
-    # 验证当前密码
-    if not verify_password(payload.current_password, current_user.password_hash):
+    # 先校验新密码强度（长度、弱口令、与用户名/邮箱前缀相同等），再做哈希计算
+    password_error = validate_password_strength(
+        payload.new_password,
+        username=current_user.username,
+        email=current_user.email,
+    )
+    if password_error:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=password_error)
+
+    # 验证当前密码（兼容旧版 SHA256 哈希；CPU 密集计算放到线程池执行）
+    if not await verify_password_async(payload.current_password, current_user.password_hash or ""):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="当前密码不正确")
     
-    # 验证新密码长度
-    if len(payload.new_password) < 6:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="新密码长度不能少于6位")
-    
-    # 更新密码
-    current_user.password_hash = get_password_hash(payload.new_password)
+    # 更新密码，并递增令牌版本使已签发的旧令牌立即失效；改密后清除登录锁定状态与失败计数
+    current_user.password_hash = await asyncio.to_thread(get_password_hash, payload.new_password)
+    current_user.token_version = int(current_user.token_version or 0) + 1
+    clear_login_lock(current_user)
     await user_service.update(current_user, UserUpdate())
     
     return ApiResponse(success=True, message="密码修改成功")

@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from loguru import logger
 
 from common.utils.temporal.date_filters import date_range_conditions
+from common.utils.account.proxy import get_account_proxy_route
 
 from common.models.xy_order import XYOrder
 from common.models.xy_account import XYAccount
@@ -1861,8 +1862,8 @@ class OrderService:
         import aiohttp
         from common.utils.xianyu.xianyu_utils import trans_cookies, generate_sign
         from common.utils.account.cookie_refresh import (
-            is_token_expired_error, handle_token_expired_response,
-            update_account_cookies_in_db,
+            is_token_expired_error,
+            apply_cookie_updates_to_account,
             is_session_expired_error, trigger_password_login_async,
             mark_account_session_expired,
             extract_cookies_from_response, merge_cookies,
@@ -1909,9 +1910,11 @@ class OrderService:
             'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/138.0.0.0 Safari/537.36',
         }
         
+        proxy_route = await get_account_proxy_route(account_id)
+        proxy_connector = proxy_route.connector  # 只读取一次：socks 代理每次读取都会新建 connector
         async with aiohttp.ClientSession(
-            connector=get_goofish_connector(),
-            connector_owner=False,
+            connector=proxy_connector or get_goofish_connector(),
+            connector_owner=proxy_connector is not None,
             cookie_jar=aiohttp.DummyCookieJar(),
         ) as session:
             async with session.post(
@@ -1919,6 +1922,7 @@ class OrderService:
                 params=params,
                 data={'data': data_val},
                 headers=headers,
+                proxy=proxy_route.request_proxy,
                 timeout=aiohttp.ClientTimeout(total=20)
             ) as response:
                 res_json = await response.json(content_type=None)
@@ -1940,12 +1944,12 @@ class OrderService:
                             f"账号 {account_id or '未知账号'} 获取闲鱼订单列表第{page}页令牌过期，"
                             f"接口返回: ret={ret}，准备刷新Cookie后重试"
                         )
-                        has_new, new_cookies_str = handle_token_expired_response(
-                            response, cookies_str
-                        )
-                        if has_new:
-                            if account_id:
-                                await update_account_cookies_in_db(account_id, new_cookies_str)
+                        # 响应 Set-Cookie 中的新字段在行锁保护下合并写回数据库，并以合并结果重试
+                        response_cookies = extract_cookies_from_response(response)
+                        if response_cookies:
+                            new_cookies_str, _cookie_saved = await apply_cookie_updates_to_account(
+                                account_id, cookies_str, response_cookies
+                            )
                             # 用新Cookie重试，并将最新Cookie传递给调用方
                             retry_result = await self._fetch_sold_orders_page(
                                 new_cookies_str, page, account_id, is_retry=True,
@@ -2269,8 +2273,9 @@ class OrderService:
         import aiohttp
         from common.utils.xianyu.xianyu_utils import trans_cookies, generate_sign
         from common.utils.account.cookie_refresh import (
-            is_token_expired_error, handle_token_expired_response,
-            update_account_cookies_in_db,
+            is_token_expired_error,
+            apply_cookie_updates_to_account,
+            extract_cookies_from_response,
             is_session_expired_error, trigger_password_login_async,
             mark_account_session_expired
         )
@@ -2314,9 +2319,11 @@ class OrderService:
             'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/138.0.0.0 Safari/537.36',
         }
 
+        proxy_route = await get_account_proxy_route(account_id)
+        proxy_connector = proxy_route.connector  # 只读取一次：socks 代理每次读取都会新建 connector
         async with aiohttp.ClientSession(
-            connector=get_goofish_connector(),
-            connector_owner=False,
+            connector=proxy_connector or get_goofish_connector(),
+            connector_owner=proxy_connector is not None,
             cookie_jar=aiohttp.DummyCookieJar(),
         ) as session:
             async with session.post(
@@ -2324,6 +2331,7 @@ class OrderService:
                 params=params,
                 data={'data': data_val},
                 headers=headers,
+                proxy=proxy_route.request_proxy,
                 timeout=aiohttp.ClientTimeout(total=20)
             ) as response:
                 res_json = await response.json()
@@ -2337,10 +2345,12 @@ class OrderService:
                         logger.warning(
                             f"账号 {account_id or '未知账号'} 获取退款订单(disputeStatus={dispute_status})令牌过期，准备刷新Cookie后重试"
                         )
-                        has_new, new_cookies_str = handle_token_expired_response(response, cookies_str)
-                        if has_new:
-                            if account_id:
-                                await update_account_cookies_in_db(account_id, new_cookies_str)
+                        # 响应 Set-Cookie 中的新字段在行锁保护下合并写回数据库，并以合并结果重试
+                        response_cookies = extract_cookies_from_response(response)
+                        if response_cookies:
+                            new_cookies_str, _cookie_saved = await apply_cookie_updates_to_account(
+                                account_id, cookies_str, response_cookies
+                            )
                             retry_result = await self._fetch_refund_orders_page(
                                 new_cookies_str, dispute_status, account_id, is_retry=True
                             )
@@ -2607,8 +2617,9 @@ class OrderService:
         import aiohttp
         from common.utils.xianyu.xianyu_utils import trans_cookies, generate_sign
         from common.utils.account.cookie_refresh import (
-            is_token_expired_error, handle_token_expired_response,
-            update_account_cookies_in_db,
+            is_token_expired_error,
+            apply_cookie_updates_to_account,
+            extract_cookies_from_response,
             is_session_expired_error, trigger_password_login_async,
             mark_account_session_expired
         )
@@ -2645,9 +2656,11 @@ class OrderService:
         }
 
         try:
+            proxy_route = await get_account_proxy_route(account_id)
+            proxy_connector = proxy_route.connector  # 只读取一次：socks 代理每次读取都会新建 connector
             async with aiohttp.ClientSession(
-                connector=get_goofish_connector(),
-                connector_owner=False,
+                connector=proxy_connector or get_goofish_connector(),
+                connector_owner=proxy_connector is not None,
                 cookie_jar=aiohttp.DummyCookieJar(),
             ) as session:
                 async with session.post(
@@ -2655,6 +2668,7 @@ class OrderService:
                     params=params,
                     data={'data': data_val},
                     headers=headers,
+                    proxy=proxy_route.request_proxy,
                     timeout=aiohttp.ClientTimeout(total=20)
                 ) as response:
                     res_json = await response.json()
@@ -2668,10 +2682,12 @@ class OrderService:
                             logger.warning(
                                 f"账号 {account_id or '未知账号'} 订单 {order_no} 退款记录查询令牌过期，准备刷新Cookie后重试"
                             )
-                            has_new, new_cookies_str = handle_token_expired_response(response, cookies_str)
-                            if has_new:
-                                if account_id:
-                                    await update_account_cookies_in_db(account_id, new_cookies_str)
+                            # 响应 Set-Cookie 中的新字段在行锁保护下合并写回数据库，并以合并结果重试
+                            response_cookies = extract_cookies_from_response(response)
+                            if response_cookies:
+                                new_cookies_str, _cookie_saved = await apply_cookie_updates_to_account(
+                                    account_id, cookies_str, response_cookies
+                                )
                                 return await self._fetch_refund_records_page(
                                     new_cookies_str, order_no, account_id, is_retry=True
                                 )
@@ -2934,9 +2950,11 @@ class OrderDetailService:
                 'cookie': self.cookies_str,
             }
             
+            proxy_route = await get_account_proxy_route(self.cookie_id)
+            proxy_connector = proxy_route.connector  # 只读取一次：socks 代理每次读取都会新建 connector
             async with aiohttp.ClientSession(
-                connector=get_goofish_connector(),
-                connector_owner=False,
+                connector=proxy_connector or get_goofish_connector(),
+                connector_owner=proxy_connector is not None,
                 cookie_jar=aiohttp.DummyCookieJar(),
             ) as session:
                 async with session.post(
@@ -2944,6 +2962,7 @@ class OrderDetailService:
                     params=params,
                     data={'data': data_val},
                     headers=headers,
+                    proxy=proxy_route.request_proxy,
                     timeout=aiohttp.ClientTimeout(total=20)
                 ) as response:
                     res_json = await response.json()
@@ -2992,17 +3011,18 @@ class OrderDetailService:
         """
         try:
             from common.utils.account.cookie_refresh import (
-                extract_cookies_from_response, merge_cookies,
-                update_account_cookies_in_db
+                apply_cookie_updates_to_account, extract_cookies_from_response,
             )
             
             new_cookies = extract_cookies_from_response(response)
             if new_cookies:
-                self.cookies_str = merge_cookies(self.cookies_str, new_cookies)
-                # 写入数据库
-                await update_account_cookies_in_db(self.cookie_id, self.cookies_str)
+                # 响应 Set-Cookie 中的新字段在行锁保护下合并写回数据库，并同步内存 Cookie
+                self.cookies_str, cookie_saved = await apply_cookie_updates_to_account(
+                    self.cookie_id, self.cookies_str, new_cookies
+                )
                 logger.info(
-                    f"【{self.cookie_id}】已从响应中合并 {len(new_cookies)} 个Cookie字段并更新到数据库"
+                    f"【{self.cookie_id}】已从响应中合并 {len(new_cookies)}个Cookie字段，"
+                    f"{'已更新到数据库' if cookie_saved else '但写入数据库失败'}"
                 )
         except Exception as e:
             logger.warning(f"【{self.cookie_id}】处理响应Cookie失败: {e}")
@@ -3307,8 +3327,9 @@ class OrderStatusChecker:
             import aiohttp
             from common.utils.xianyu.xianyu_utils import trans_cookies, generate_sign
             from common.utils.account.cookie_refresh import (
-                is_token_expired_error, handle_token_expired_response,
-                update_account_cookies_in_db,
+                is_token_expired_error,
+                apply_cookie_updates_to_account,
+                extract_cookies_from_response,
                 is_session_expired_error, trigger_password_login_async,
                 mark_account_session_expired
             )
@@ -3345,9 +3366,11 @@ class OrderStatusChecker:
                 'cookie': self.cookies_str,
             }
             
+            proxy_route = await get_account_proxy_route(self.account_id)
+            proxy_connector = proxy_route.connector  # 只读取一次：socks 代理每次读取都会新建 connector
             async with aiohttp.ClientSession(
-                connector=get_goofish_connector(),
-                connector_owner=False,
+                connector=proxy_connector or get_goofish_connector(),
+                connector_owner=proxy_connector is not None,
                 cookie_jar=aiohttp.DummyCookieJar(),
             ) as session:
                 async with session.post(
@@ -3355,6 +3378,7 @@ class OrderStatusChecker:
                     params=params,
                     data={'data': data_val},
                     headers=headers,
+                    proxy=proxy_route.request_proxy,
                     timeout=aiohttp.ClientTimeout(total=20)
                 ) as response:
                     res_json = await response.json()
@@ -3369,15 +3393,12 @@ class OrderStatusChecker:
                                 f"账号 {self.account_id or '未知账号'} 订单 {order_id} 查询详情令牌过期，"
                                 f"接口返回: ret={ret_list}，准备刷新Cookie后重试"
                             )
-                            has_new, new_cookies_str = handle_token_expired_response(
-                                response, self.cookies_str
-                            )
-                            if has_new:
-                                # 更新数据库
-                                if self.account_id:
-                                    await update_account_cookies_in_db(self.account_id, new_cookies_str)
-                                # 更新本地Cookie并重试
-                                self.cookies_str = new_cookies_str
+                            # 响应 Set-Cookie 中的新字段在行锁保护下合并写回数据库，并同步内存 Cookie 后重试
+                            response_cookies = extract_cookies_from_response(response)
+                            if response_cookies:
+                                self.cookies_str, _cookie_saved = await apply_cookie_updates_to_account(
+                                    self.account_id, self.cookies_str, response_cookies
+                                )
                                 return await self._fetch_raw_order_detail(order_id, is_retry=True)
                             else:
                                 logger.warning(f"账号 {self.account_id or '未知账号'} 订单 {order_id} 查询详情令牌过期，但响应中没有Set-Cookie，无法重试")

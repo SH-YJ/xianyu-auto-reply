@@ -16,7 +16,35 @@ from urllib.parse import quote
 from loguru import logger
 
 from common.services.notifications.email_log_service import record_email_log
+from common.utils.net.safe_http import (
+    describe_http_exception,
+    pinned_aiohttp_session,
+    read_aiohttp_text_limited,
+    redact_url,
+    resolve_public_target,
+)
 from common.utils.net.shared_http import shared_aiohttp_session
+
+
+def _safe_error_description(exc: BaseException) -> str:
+    """异常描述供日志使用：HTTP 客户端异常（aiohttp / httpx）的消息里可能带有
+    完整请求 URL（含钉钉 sign、access_token 等查询参数），统一脱敏后输出。"""
+    description = describe_http_exception(exc)
+    # aiohttp 异常文本中的 URL 位于 url='...' 片段内，describe_http_exception
+    # 只识别带 request 属性的异常；这里对原始消息再做一次 URL 查询串剥离兜底。
+    if "request" not in getattr(exc, "__dict__", {}) and getattr(exc, "request_info", None) is not None:
+        raw = f"{type(exc).__name__}: {exc}"
+        try:
+            url = getattr(exc.request_info, "real_url", None) or getattr(exc.request_info, "url", None)
+            if url is not None:
+                redacted = redact_url(str(url))
+                raw_url = str(url)
+                if raw_url and raw_url in raw:
+                    return raw.replace(raw_url, redacted)
+        except Exception:  # noqa: BLE001 - 脱敏失败时退回原始描述
+            pass
+        return raw
+    return description
 
 
 def parse_notification_config(config) -> Dict[str, Any]:
@@ -83,8 +111,9 @@ async def send_dingtalk_notification(config_data: Dict[str, Any], message: str) 
             }
         }
 
-        async with shared_aiohttp_session() as session:
-            async with session.post(webhook_url, json=data, timeout=10) as response:
+        target = await resolve_public_target(webhook_url, "钉钉Webhook地址")
+        async with pinned_aiohttp_session(target) as session:
+            async with session.post(webhook_url, json=data, timeout=10, allow_redirects=False) as response:
                 if response.status == 200:
                     logger.info("📱 钉钉通知发送成功")
                     return True
@@ -93,7 +122,7 @@ async def send_dingtalk_notification(config_data: Dict[str, Any], message: str) 
                     return False
 
     except Exception as e:
-        logger.error(f"📱 发送钉钉通知异常: {e}")
+        logger.error(f"📱 发送钉钉通知异常: {_safe_error_description(e)}")
         return False
 
 
@@ -136,10 +165,11 @@ async def send_feishu_notification(config_data: Dict[str, Any], message: str) ->
         if sign:
             data["sign"] = sign
 
-        async with shared_aiohttp_session() as session:
-            async with session.post(webhook_url, json=data, timeout=10) as response:
+        target = await resolve_public_target(webhook_url, "飞书Webhook地址")
+        async with pinned_aiohttp_session(target) as session:
+            async with session.post(webhook_url, json=data, timeout=10, allow_redirects=False) as response:
                 if response.status == 200:
-                    response_text = await response.text()
+                    response_text = await read_aiohttp_text_limited(response, 1024 * 1024)
                     try:
                         response_json = json.loads(response_text)
                         if response_json.get('code') == 0:
@@ -156,7 +186,7 @@ async def send_feishu_notification(config_data: Dict[str, Any], message: str) ->
                     return False
 
     except Exception as e:
-        logger.error(f"📱 发送飞书通知异常: {e}")
+        logger.error(f"📱 发送飞书通知异常: {_safe_error_description(e)}")
         return False
 
 
@@ -189,10 +219,11 @@ async def send_bark_notification(config_data: Dict[str, Any], message: str) -> b
         if url:
             data["url"] = url
 
-        async with shared_aiohttp_session() as session:
-            async with session.post(api_url, json=data, timeout=10) as response:
+        target = await resolve_public_target(api_url, "Bark服务地址")
+        async with pinned_aiohttp_session(target) as session:
+            async with session.post(api_url, json=data, timeout=10, allow_redirects=False) as response:
                 if response.status == 200:
-                    response_text = await response.text()
+                    response_text = await read_aiohttp_text_limited(response, 1024 * 1024)
                     try:
                         response_json = json.loads(response_text)
                         if response_json.get('code') == 200:
@@ -206,7 +237,7 @@ async def send_bark_notification(config_data: Dict[str, Any], message: str) -> b
                 return False
 
     except Exception as e:
-        logger.error(f"📱 发送Bark通知异常: {e}")
+        logger.error(f"📱 发送Bark通知异常: {_safe_error_description(e)}")
         return False
 
 
@@ -477,14 +508,15 @@ async def send_webhook_notification(config_data: Dict[str, Any], message: str) -
             'source': 'xianyu-auto-reply'
         }
 
-        async with shared_aiohttp_session() as session:
+        target = await resolve_public_target(webhook_url, "Webhook通知地址")
+        async with pinned_aiohttp_session(target) as session:
             if http_method == 'POST':
-                async with session.post(webhook_url, json=data, headers=headers, timeout=10) as response:
+                async with session.post(webhook_url, json=data, headers=headers, timeout=10, allow_redirects=False) as response:
                     if response.status == 200:
                         logger.info("📱 Webhook通知发送成功")
                         return True
             elif http_method == 'PUT':
-                async with session.put(webhook_url, json=data, headers=headers, timeout=10) as response:
+                async with session.put(webhook_url, json=data, headers=headers, timeout=10, allow_redirects=False) as response:
                     if response.status == 200:
                         logger.info("📱 Webhook通知发送成功")
                         return True
@@ -493,7 +525,7 @@ async def send_webhook_notification(config_data: Dict[str, Any], message: str) -
         return False
 
     except Exception as e:
-        logger.error(f"📱 发送Webhook通知异常: {e}")
+        logger.error(f"📱 发送Webhook通知异常: {_safe_error_description(e)}")
         return False
 
 
@@ -510,8 +542,9 @@ async def send_wechat_notification(config_data: Dict[str, Any], message: str) ->
             "text": {"content": message}
         }
 
-        async with shared_aiohttp_session() as session:
-            async with session.post(webhook_url, json=data, timeout=10) as response:
+        target = await resolve_public_target(webhook_url, "微信Webhook地址")
+        async with pinned_aiohttp_session(target) as session:
+            async with session.post(webhook_url, json=data, timeout=10, allow_redirects=False) as response:
                 if response.status == 200:
                     logger.info("📱 微信通知发送成功")
                     return True
@@ -519,7 +552,7 @@ async def send_wechat_notification(config_data: Dict[str, Any], message: str) ->
                 return False
 
     except Exception as e:
-        logger.error(f"📱 发送微信通知异常: {e}")
+        logger.error(f"📱 发送微信通知异常: {_safe_error_description(e)}")
         return False
 
 
@@ -554,10 +587,11 @@ async def send_pushplus_notification(config_data: Dict[str, Any], message: str) 
         if topic:
             data["topic"] = topic
 
-        async with shared_aiohttp_session() as session:
-            async with session.post(api_url, json=data, timeout=10) as response:
+        target = await resolve_public_target(api_url, "PushPlus服务地址")
+        async with pinned_aiohttp_session(target) as session:
+            async with session.post(api_url, json=data, timeout=10, allow_redirects=False) as response:
                 if response.status == 200:
-                    response_text = await response.text()
+                    response_text = await read_aiohttp_text_limited(response, 1024 * 1024)
                     try:
                         response_json = json.loads(response_text)
                         if response_json.get('code') == 200:
@@ -574,7 +608,7 @@ async def send_pushplus_notification(config_data: Dict[str, Any], message: str) 
                     return False
 
     except Exception as e:
-        logger.error(f"📱 发送PushPlus通知异常: {e}")
+        logger.error(f"📱 发送PushPlus通知异常: {_safe_error_description(e)}")
         return False
 
 
@@ -596,7 +630,7 @@ async def send_telegram_notification(config_data: Dict[str, Any], message: str) 
         }
 
         async with shared_aiohttp_session() as session:
-            async with session.post(api_url, json=data, timeout=10) as response:
+            async with session.post(api_url, json=data, timeout=10, allow_redirects=False) as response:
                 if response.status == 200:
                     logger.info("📱 Telegram通知发送成功")
                     return True
@@ -604,5 +638,5 @@ async def send_telegram_notification(config_data: Dict[str, Any], message: str) 
                 return False
 
     except Exception as e:
-        logger.error(f"📱 发送Telegram通知异常: {e}")
+        logger.error(f"📱 发送Telegram通知异常: {_safe_error_description(e)}")
         return False

@@ -11,21 +11,23 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from typing import Any
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator
 
 import aiohttp
 from loguru import logger
 
 from common.services.accounts.account_cookie_service import merge_account_cookie_fields
 from common.utils.account.cookie_refresh import (
+    apply_cookie_updates_to_account,
     extract_cookies_from_response,
     is_token_expired_error,
     is_session_expired_error,
     mark_account_session_expired,
     merge_cookies,
     trigger_password_login_async,
-    update_account_cookies_in_db,
 )
+from common.utils.account.proxy import AiohttpProxyRoute, get_account_proxy_route
 from common.utils.xianyu.xianyu_utils import generate_sign, trans_cookies
 from common.utils.net.shared_http import shared_aiohttp_session
 
@@ -62,7 +64,6 @@ async def _persist_response_cookies(
     if not new_cookies:
         return cookies_str, True, "未返回新Cookie", False
 
-    merged_cookies_str = merge_cookies(cookies_str, new_cookies)
     if account_row_id is not None and account_row_id > 0:
         saved_cookies_str = await merge_account_cookie_fields(
             account_row_id,
@@ -76,19 +77,46 @@ async def _persist_response_cookies(
                 f"已更新{len(new_cookies)}个Cookie字段",
                 True,
             )
-        return merged_cookies_str, False, "删除接口Cookie合并写回失败", True
+        return (
+            merge_cookies(cookies_str, new_cookies),
+            False,
+            "删除接口Cookie合并写回失败",
+            True,
+        )
 
-    saved = await update_account_cookies_in_db(
+    # 响应 Set-Cookie 中的新字段在行锁保护下合并写回数据库
+    saved_cookies_str, saved = await apply_cookie_updates_to_account(
         account_id,
-        merged_cookies_str,
+        cookies_str,
+        new_cookies,
         owner_id=owner_id,
     )
     return (
-        merged_cookies_str,
+        saved_cookies_str,
         saved,
         f"已更新{len(new_cookies)}个Cookie字段" if saved else "删除接口Cookie写回失败",
         True,
     )
+
+
+@asynccontextmanager
+async def _delete_http_session(
+    proxy_route: AiohttpProxyRoute,
+) -> AsyncIterator[aiohttp.ClientSession]:
+    """删除接口使用的 HTTP 会话
+
+    socks 代理需要专属 connector，无法复用进程级共享连接池，使用随用随关的独立会话；
+    直连与 HTTP 代理复用进程级共享会话（HTTP 代理通过请求级 proxy 参数生效）。
+    """
+    connector = proxy_route.connector  # 只读取一次：socks 代理每次读取都会新建 connector
+    if connector is not None:
+        async with aiohttp.ClientSession(
+            connector=connector, cookie_jar=aiohttp.DummyCookieJar()
+        ) as session:
+            yield session
+        return
+    async with shared_aiohttp_session() as session:
+        yield session
 
 
 async def _delete_item_with_session(
@@ -100,6 +128,7 @@ async def _delete_item_with_session(
     retry_count: int,
     account_row_id: int | None,
     owner_id: int | None,
+    proxy_route: AiohttpProxyRoute = AiohttpProxyRoute(),
 ) -> dict[str, Any]:
     """使用指定 HTTP 会话删除一个商品。"""
     current_cookies = cookies_str
@@ -166,6 +195,7 @@ async def _delete_item_with_session(
                 params=params,
                 data={"data": data_value},
                 headers=headers,
+                proxy=proxy_route.request_proxy,
                 timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
             ) as response:
                 response_json = await response.json(content_type=None)
@@ -337,7 +367,9 @@ async def delete_item_from_xianyu(
             "cookie_saved": True,
             "cookie_message": "未调用删除接口",
         }
-    async with shared_aiohttp_session() as http_session:
+    # 账号配置了代理时走代理，与长连接保持同一出口 IP
+    proxy_route = await get_account_proxy_route(account_id, owner_id=owner_id)
+    async with _delete_http_session(proxy_route) as http_session:
         return await _delete_item_with_session(
             http_session=http_session,
             account_id=account_id,
@@ -346,6 +378,7 @@ async def delete_item_from_xianyu(
             retry_count=retry_count,
             account_row_id=account_row_id,
             owner_id=owner_id,
+            proxy_route=proxy_route,
         )
 
 
@@ -370,7 +403,9 @@ async def batch_delete_items_from_xianyu(
 
     current_cookies = cookies_str
     results: list[dict[str, Any]] = []
-    async with shared_aiohttp_session() as http_session:
+    # 账号配置了代理时走代理，与长连接保持同一出口 IP
+    proxy_route = await get_account_proxy_route(account_id, owner_id=owner_id)
+    async with _delete_http_session(proxy_route) as http_session:
         for item_index, item_id in enumerate(cleaned_ids):
             result = await _delete_item_with_session(
                 http_session=http_session,
@@ -380,6 +415,7 @@ async def batch_delete_items_from_xianyu(
                 retry_count=0,
                 account_row_id=account_row_id,
                 owner_id=owner_id,
+                proxy_route=proxy_route,
             )
             current_cookies = str(result.get("cookies_str") or current_cookies)
             results.append(

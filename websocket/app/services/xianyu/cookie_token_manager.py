@@ -15,7 +15,7 @@ import json
 import random
 import time
 import aiohttp
-from typing import Optional
+from typing import Iterable, Mapping, Optional
 from loguru import logger
 from sqlalchemy import select
 
@@ -51,7 +51,12 @@ from common.services.captcha.token_response import (
     is_token_expired_response,
 )
 from common.services.captcha.weighted_runner import real_mouse_weighted_runner
-from common.utils.account.cookie_refresh import get_account_by_identity, update_account_cookies_in_db
+from common.utils.account.cookie_refresh import (
+    cookie_dict_to_string,
+    diff_cookie_strings,
+    get_account_by_identity,
+    merge_and_save_account_cookies,
+)
 from common.utils.xianyu.xianyu_utils import trans_cookies
 from common.utils.temporal.time_utils import get_beijing_now_naive, random_token_cache_expiry
 from common.utils.crypto.token_cache import TokenCacheValidity, classify_token_cache_validity
@@ -376,7 +381,7 @@ class CookieTokenManager:
         self.last_token_refresh_status = "success_from_cache"
         self.parent._using_expired_startup_token = False
         logger.info(f"【{self.cookie_id}】使用数据库缓存的Token和Device ID")
-        logger.info(f"【{self.cookie_id}】缓存Token: {cached_token}")
+        logger.info(f"【{self.cookie_id}】缓存Token长度: {len(cached_token)}（内容已脱敏）")
         logger.info(f"【{self.cookie_id}】缓存Device ID: {cached_device_id}")
         if cached.get("expired_fallback"):
             reason = cached.get("expired_fallback_reason")
@@ -484,54 +489,59 @@ class CookieTokenManager:
         self._refetch_new_token = None
         self._refetch_new_cookies = {}
 
-    async def update_config_cookies(self) -> bool:
-        """更新数据库中的 Cookie（不覆盖账号密码等其他字段）。
+    async def _persist_cookie_updates(
+        self,
+        cookie_updates: Mapping[str, Optional[str]],
+        *,
+        delete_keys: Iterable[str] = (),
+    ) -> bool:
+        """把本次获得的 Cookie 字段增量合并写回数据库，并同步实例内存 Cookie。
+
+        统一走 merge_and_save_account_cookies：在数据库行锁保护下只合并本次涉及的字段，
+        未涉及的字段保留数据库中的最新值，不再用实例内存中的整份 Cookie 覆盖数据库；
+        写回成功后实例内存与数据库合并结果一致。
+
+        Args:
+            cookie_updates: 本次获得的 Cookie 字段（值为 None 或空串表示删除该字段）
+            delete_keys: 需要删除的 Cookie 字段名
 
         Returns:
-            写回成功返回 True，账号缺失、数据库失败或异常返回 False。
+            写回成功返回 True；账号缺失、数据库失败或异常返回 False（此时实例内存保持不变）。
         """
         try:
-            # 更新数据库中的Cookie
-            if hasattr(self.parent, 'cookie_id') and self.cookie_id:
-                try:
-                    # 获取当前Cookie的用户ID，避免在刷新时改变所有者
-                    current_user_id = None
-                    if hasattr(self.parent, 'user_id') and self.parent.user_id:
-                        current_user_id = self.parent.user_id
-
-                    # 打印要保存的x5sec值
-                    cookies_dict = trans_cookies(self.cookies_str)
-                    logger.warning(f"【{self.cookie_id}】update_config_cookies保存的x5sec: {cookies_dict.get('x5sec', '无')[:80]}...")
-                    
-                    # 使用 update_cookie_account_info 避免覆盖其他字段
-                    success = await update_account_cookies_in_db(
-                        self.cookie_id, 
-                        self.cookies_str,
-                        owner_id=current_user_id,
-                    )
-                    if not success:
-                        logger.warning(f"更新Cookie到数据库失败: {self.cookie_id}")
-                        await self.send_token_refresh_notification(
-                            f"数据库Cookie更新失败: {self.cookie_id}",
-                            "db_update_failed",
-                        )
-                        return False
-                    else:
-                        logger.warning(f"已更新Cookie到数据库: {self.cookie_id}")
-                        return True
-                except Exception as e:
-                    logger.error(f"更新数据库Cookie失败: {self._safe_str(e)}")
-                    await self.send_token_refresh_notification(f"数据库Cookie更新失败: {str(e)}", "db_update_failed")
-                    return False
-            else:
+            if not (hasattr(self.parent, 'cookie_id') and self.cookie_id):
                 logger.warning("Cookie ID不存在，无法更新数据库")
                 await self.send_token_refresh_notification("Cookie ID不存在，无法更新数据库", "cookie_id_missing")
                 return False
 
+            # 获取当前Cookie的用户ID，避免在刷新时改变所有者
+            current_user_id = None
+            if hasattr(self.parent, 'user_id') and self.parent.user_id:
+                current_user_id = self.parent.user_id
+
+            merged_cookies = await merge_and_save_account_cookies(
+                None,
+                self.cookie_id,
+                cookie_updates,
+                delete_keys=delete_keys,
+                owner_id=current_user_id,
+            )
         except Exception as e:
-            logger.error(f"更新Cookie失败: {self._safe_str(e)}")
-            await self.send_token_refresh_notification(f"Cookie更新失败: {str(e)}", "cookie_update_failed")
+            logger.error(f"【{self.cookie_id}】Cookie增量合并写回数据库失败: {self._safe_str(e)}")
+            await self.send_token_refresh_notification(
+                f"数据库Cookie更新失败: {self._safe_str(e)}", "db_update_failed"
+            )
             return False
+
+        # 打印保存后的x5sec值
+        x5sec_value = merged_cookies.get('x5sec', '')
+        logger.warning(f"【{self.cookie_id}】Cookie合并写回后保存的x5sec长度: {len(x5sec_value)}（内容已脱敏）")
+
+        # 同步实例内存，保证与数据库合并结果一致
+        self.cookies = dict(merged_cookies)
+        self.cookies_str = cookie_dict_to_string(merged_cookies)
+        logger.warning(f"已更新Cookie到数据库: {self.cookie_id}")
+        return True
 
     # ==================== 滑块验证检测 ====================
 
@@ -718,11 +728,8 @@ class CookieTokenManager:
                 if not refetched_cookies:
                     return True
                 try:
-                    self.cookies.update(refetched_cookies)
-                    self.cookies_str = "; ".join(
-                        f"{key}={value}" for key, value in self.cookies.items()
-                    )
-                    if not await self.update_config_cookies():
+                    # 只合并写回重取验证链接时下发的字段增量，数据库合并结果同步到实例内存
+                    if not await self._persist_cookie_updates(refetched_cookies):
                         logger.error(
                             f"【{self.cookie_id}】重取验证链接时下发的"
                             "Cookie未能写回数据库"
@@ -881,21 +888,15 @@ class CookieTokenManager:
                             updated_cookies[cookie_name] = cookie_value
                             new_cookie_count += 1
 
-                    cookies_str = "; ".join([f"{k}={v}" for k, v in updated_cookies.items()])
-
                     # 更新数据库
                     try:
-                        old_cookies_str = self.cookies_str
-                        old_cookies_dict = self.cookies.copy()
-
-                        self.cookies_str = cookies_str
-                        self.cookies = updated_cookies
-                        
                         # 打印更新后的x5sec值
-                        logger.warning(f"【{self.cookie_id}】准备保存到数据库的x5sec: {updated_cookies.get('x5sec', '无')}")
+                        logger.warning(f"【{self.cookie_id}】准备保存到数据库的x5sec长度: {len(updated_cookies.get('x5sec', ''))}（内容已脱敏）")
 
-                        if not await self.update_config_cookies():
+                        # 只合并写回滑块下发的 x5 相关字段增量，数据库合并结果同步到实例内存
+                        if not await self._persist_cookie_updates(x5sec_cookies):
                             raise RuntimeError("滑块Cookie写回数据库失败")
+                        cookies_str = self.cookies_str
                         logger.info(f"【{self.cookie_id}】滑块验证成功后，数据库cookies已自动更新")
                         logger.info(f"【{self.cookie_id}】滑块验证成功: 新增{new_cookie_count}个x5, 更新{updated_cookie_count}个x5")
 
@@ -906,8 +907,6 @@ class CookieTokenManager:
 
                     except Exception as update_e:
                         logger.error(f"【{self.cookie_id}】自动更新数据库cookies失败: {self._safe_str(update_e)}")
-                        self.cookies_str = old_cookies_str
-                        self.cookies = old_cookies_dict
                         return None
 
                     return cookies_str
@@ -1035,25 +1034,9 @@ class CookieTokenManager:
                 logger.error(f"【{self.cookie_id}】新cookies解析异常: {self._safe_str(parse_e)}")
                 return False
 
-            # 合并cookies
-            current_cookies_dict = trans_cookies(self.cookies_str)
-            merged_cookies_dict = current_cookies_dict.copy()
-
-            for key, value in new_cookies_dict.items():
-                merged_cookies_dict[key] = value
-
-            merged_cookies_str = '; '.join([f"{k}={v}" for k, v in merged_cookies_dict.items()])
-
-            # 更新实例cookies
-            self.cookies_str = merged_cookies_str
-            self.cookies = merged_cookies_dict
-
-            # 更新数据库
-            if not await self.update_config_cookies():
-                self.cookies_str = "; ".join(
-                    f"{key}={value}" for key, value in current_cookies_dict.items()
-                )
-                self.cookies = current_cookies_dict
+            # 新 Cookie 字段合并写回数据库（行锁保护，保留数据库中未涉及的字段），实例内存同步为合并结果；
+            # 写回失败时实例内存保持不变
+            if not await self._persist_cookie_updates(new_cookies_dict):
                 logger.error(f"【{self.cookie_id}】Cookie写回数据库失败，本次不重启")
                 return False
             logger.info(f"【{self.cookie_id}】cookies已更新到数据库")
@@ -1093,13 +1076,10 @@ class CookieTokenManager:
                     token_expiry_retry_count,
                 )
         except TokenRequestLockError as exc:
-            logger.error(f"【{self.cookie_id}】{exc}")
-            self.current_token = None
-            self.last_token_refresh_status = "failed_token_request_lock"
-            await self.send_token_refresh_notification(
-                str(exc),
-                "token_request_lock_failed",
-            )
+            # 锁被其它刷新任务占用只代表本次跳过，不能清空在线有效 Token，
+            # 也不发送告警通知，等待下次刷新/重试即可。
+            logger.warning(f"【{self.cookie_id}】{exc}")
+            self.last_token_refresh_status = "skipped_token_request_lock"
             return None
 
     async def _refresh_token_with_lock(
@@ -1254,6 +1234,8 @@ class CookieTokenManager:
                 self.device_id,
                 api_mode=token_api_mode,
                 log_tag=self.cookie_id,
+                # Token 接口携带本账号 Cookie，使用实例当前生效的代理，与长连接保持同一出口 IP
+                proxy_config=getattr(self.parent, 'proxy_config', None),
             )
             if api_result.device_id and api_result.device_id != self.device_id:
                 self.device_id = api_result.device_id
@@ -1263,14 +1245,14 @@ class CookieTokenManager:
                 f"状态码={api_result.status_code}, 耗时={api_result.duration_seconds:.2f}秒"
             )
             res_json = api_result.response_json
-            logger.info(f"【{self.cookie_id}】Token刷新响应: {json.dumps(res_json, ensure_ascii=False)[:500]}")
+            res_keys = list(res_json.keys()) if isinstance(res_json, dict) else type(res_json).__name__
+            logger.info(f"【{self.cookie_id}】Token刷新响应字段: {res_keys}（内容已脱敏）")
 
             # 检查并更新Cookie
             new_cookies = api_result.response_cookies
             if new_cookies:
-                self.cookies.update(new_cookies)
-                self.cookies_str = '; '.join([f"{k}={v}" for k, v in self.cookies.items()])
-                if await self.update_config_cookies():
+                # Token 接口下发的 Cookie 字段增量合并写回数据库（行锁保护），数据库合并结果同步到实例内存
+                if await self._persist_cookie_updates(new_cookies):
                     logger.warning("已更新Cookie到数据库")
                 else:
                     logger.error(
@@ -1284,7 +1266,7 @@ class CookieTokenManager:
                 self.last_token_refresh_time = time.time()
                 self.parent.last_message_received_time = 0
                 logger.warning(f"【{self.cookie_id}】Token刷新成功，已重置消息接收时间标识")
-                logger.info(f"【{self.cookie_id}】Token刷新成功，新Token: {new_token}")
+                logger.info(f"【{self.cookie_id}】Token刷新成功，新Token长度: {len(new_token)}（内容已脱敏）")
                 self.last_token_refresh_status = "success"
                 # 必须在 _set_cached_token 覆盖 _cached_token_in_use 前捕获，否则永远为 False
                 token_changed = new_token != self._cached_token_in_use
@@ -1437,13 +1419,14 @@ class CookieTokenManager:
             except Exception as retry_e:
                 logger.warning(f"【{self.cookie_id}】令牌过期重试判断异常: {self._safe_str(retry_e)}")
 
-            logger.error(f"【{self.cookie_id}】Token刷新失败: {res_json}")
+            fail_res_keys = list(res_json.keys()) if isinstance(res_json, dict) else type(res_json).__name__
+            logger.error(f"【{self.cookie_id}】Token刷新失败: 响应字段={fail_res_keys}")
             self.current_token = None
             self.last_token_refresh_status = "failed_api"
             await self._delete_cached_token()
 
             if not notification_sent:
-                await self.send_token_refresh_notification(f"Token刷新失败: {res_json}", "token_refresh_failed")
+                await self.send_token_refresh_notification(f"Token刷新失败: 响应字段={fail_res_keys}", "token_refresh_failed")
             return None
 
         except asyncio.TimeoutError:
@@ -1556,14 +1539,18 @@ class CookieTokenManager:
                 from common.services.accounts.cookie_renew_api_service import cookie_renew_api_service
                 logger.info(f"【{self.cookie_id}】先尝试接口续期（silentHasLogin + setLoginSettings）...")
                 # 记录续期前的全量cookies
-                logger.info(f"【{self.cookie_id}】[续期前全量Cookies] {self.cookies_str}")
+                logger.info(f"【{self.cookie_id}】[续期前全量Cookies] 长度={len(self.cookies_str)}（内容已脱敏）")
                 renew_result = await cookie_renew_api_service.renew(self.cookies_str, self.cookie_id)
 
                 # 不管续期是否成功，只要有Cookie字段更新就先写入数据库
                 if renew_result.updated_cookie_names:
-                    self.cookies_str = renew_result.new_cookies_str
-                    self.cookies = trans_cookies(self.cookies_str)
-                    if not await self.update_config_cookies():
+                    # 只合并写回续期接口实际变化的字段（含被移除的字段），数据库合并结果同步到实例内存
+                    changed_cookies, deleted_cookie_keys = diff_cookie_strings(
+                        self.cookies_str, renew_result.new_cookies_str
+                    )
+                    if not await self._persist_cookie_updates(
+                        changed_cookies, delete_keys=deleted_cookie_keys
+                    ):
                         raise RuntimeError("接口续期Cookie写回数据库失败")
                     logger.info(
                         f"【{self.cookie_id}】接口返回Cookie已更新 "
@@ -1572,7 +1559,7 @@ class CookieTokenManager:
                     )
 
                 # 记录续期后的全量cookies（不管成功失败都打印）
-                logger.info(f"【{self.cookie_id}】[续期后全量Cookies] {self.cookies_str}")
+                logger.info(f"【{self.cookie_id}】[续期后全量Cookies] 长度={len(self.cookies_str)}（内容已脱敏）")
 
                 if renew_result.success:
                     # 续期成功（可能是接口续期或浏览器续期），跳过密码登录

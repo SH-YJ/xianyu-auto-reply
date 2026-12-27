@@ -5,12 +5,14 @@
 """
 from __future__ import annotations
 
+import asyncio
 import math
 import random
 import re
+import secrets
 import string
 import time
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, EmailStr
@@ -34,7 +36,7 @@ from app.core.websocket_client import websocket_client
 from app.core.config import get_settings
 from common.db.session import async_session_maker
 from common.models.system_setting import SystemSetting
-from common.models.user import User
+from common.models.user import User, UserStatus
 from common.schemas.common import ApiResponse
 from common.services.notifications.email_log_service import (
     EMAIL_OPERATION_EMAIL_LOGIN_VERIFICATION_CODE,
@@ -44,6 +46,8 @@ from common.services.notifications.email_log_service import (
 )
 from common.utils.net.http_utils import get_client_ip
 from common.utils.crypto.internal_auth import build_internal_auth_headers, is_internal_api_url
+from common.services.system.redis_rate_limit_service import check_sliding_window_limit
+from common.services.users.secret_key_lookup import get_user_by_secret_key
 
 router = APIRouter(prefix="/captcha", tags=["验证码"])
 
@@ -65,7 +69,7 @@ class SendCodeRequest(BaseModel):
     """发送邮箱验证码请求"""
     email: EmailStr
     session_id: Optional[str] = None
-    type: str = "register"  # register, login 或 reset_password
+    type: Literal["register", "login", "reset_password"] = "register"  # register, login 或 reset_password
     # 极验滑动验证参数（仅忘记密码 reset_password 场景使用，参照登录逻辑）
     geetest_challenge: Optional[str] = None
     geetest_validate: Optional[str] = None
@@ -158,10 +162,10 @@ async def _is_remote_slider_blocked(db: AsyncSession) -> bool:
 # ==================== 工具函数 ====================
 
 def generate_captcha_text(length: int = 4) -> str:
-    """生成随机验证码文本"""
+    """生成随机验证码文本（使用密码学安全随机源，避免可预测）"""
     # 排除容易混淆的字符: 0, O, 1, I, l
     chars = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
-    return "".join(random.choices(chars, k=length))
+    return "".join(secrets.choice(chars) for _ in range(length))
 
 
 def _load_captcha_font(size: int = 28):
@@ -267,20 +271,40 @@ def generate_captcha_image(text: str) -> str:
 
 
 def generate_verification_code(length: int = 6) -> str:
-    """生成数字验证码"""
-    return "".join(random.choices(string.digits, k=length))
+    """生成数字验证码（使用密码学安全随机源，避免可预测）"""
+    return "".join(secrets.choice(string.digits) for _ in range(length))
 
 
 # ==================== 内存存储（简化实现，生产环境建议用Redis） ====================
 
-# 图形验证码存储: {session_id: {"code": str, "expires_at": float}}
+# 图形验证码存储: {session_id: {"code": str, "expires_at": float, "fail_count": int}}
 captcha_store: dict = {}
 
 # 邮箱验证码存储: {email: {"code": str, "type": str, "expires_at": float, "fail_count": int}}
 email_code_store: dict = {}
 
+# 单个图形验证码最大允许尝试次数，超过即作废（防暴力枚举）
+MAX_CAPTCHA_ATTEMPTS = 5
 # 单个邮箱验证码最大允许尝试次数，超过即作废（防暴力枚举）
 MAX_EMAIL_CODE_ATTEMPTS = 5
+
+# 内存存储容量上限：防止恶意请求创建大量 session_id/邮箱记录耗尽内存
+MAX_CAPTCHA_STORE_SIZE = 5000
+MAX_EMAIL_CODE_STORE_SIZE = 5000
+
+# 会话ID白名单校验：仅允许字母、数字、下划线、横线，长度 1~128
+_SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+
+# 邮箱验证码按 IP 限流：每 IP 每分钟最多 10 次
+EMAIL_CODE_IP_RATE_LIMIT_WINDOW_SECONDS = 60
+EMAIL_CODE_IP_RATE_LIMIT_MAX_REQUESTS = 10
+
+# 图形验证码生成按 IP 限流：每 IP 每分钟最多 60 次（无鉴权接口，防止被刷耗尽 CPU 与内存）
+CAPTCHA_GENERATE_IP_RATE_LIMIT_WINDOW_SECONDS = 60
+CAPTCHA_GENERATE_IP_RATE_LIMIT_MAX_REQUESTS = 60
+
+# login / reset_password 类型的验证码发送文案：不区分邮箱是否已注册，防止账号枚举
+_UNIFORM_EMAIL_CODE_SENT_MESSAGE = "如果该邮箱已注册，验证码已发送"
 
 
 def cleanup_expired_captcha():
@@ -299,14 +323,64 @@ def cleanup_expired_email_codes():
         del email_code_store[k]
 
 
+def _enforce_captcha_store_limit() -> None:
+    """限制图形验证码存储规模：达到上限后淘汰最早过期的记录（最旧）。"""
+    while len(captcha_store) >= MAX_CAPTCHA_STORE_SIZE:
+        oldest_key = min(
+            captcha_store,
+            key=lambda key: captcha_store[key].get("expires_at", 0),
+        )
+        del captcha_store[oldest_key]
+
+
+def _enforce_email_code_store_limit() -> None:
+    """限制邮箱验证码存储规模：达到上限后淘汰最早过期的记录（最旧）。"""
+    while len(email_code_store) >= MAX_EMAIL_CODE_STORE_SIZE:
+        oldest_key = min(
+            email_code_store,
+            key=lambda key: email_code_store[key].get("expires_at", 0),
+        )
+        del email_code_store[oldest_key]
+
+
 # ==================== 路由 ====================
 
 @router.post("/generate")
-async def generate_captcha(request: CaptchaRequest) -> ApiResponse:
+async def generate_captcha(http_request: Request, request: CaptchaRequest) -> ApiResponse:
     """生成图形验证码"""
+    # 校验会话ID格式，避免异常/超长 key 污染存储
+    session_id = request.session_id
+    if (
+        not session_id
+        or len(session_id) > 128
+        or not _SESSION_ID_PATTERN.fullmatch(session_id)
+    ):
+        return ApiResponse(
+            success=False,
+            message="无效的会话ID"
+        )
+
+    # 按 IP 滑动窗口限流；Redis 不可用时 fail-closed 拒绝请求（与登录、邮箱验证码接口一致）
+    try:
+        rate_limit = await check_sliding_window_limit(
+            "captcha:generate:ip",
+            get_client_ip(http_request) or "unknown",
+            window_seconds=CAPTCHA_GENERATE_IP_RATE_LIMIT_WINDOW_SECONDS,
+            max_requests=CAPTCHA_GENERATE_IP_RATE_LIMIT_MAX_REQUESTS,
+        )
+    except Exception as exc:  # noqa: BLE001 - 限流服务异常时拒绝请求，不向上暴露异常细节
+        logger.error(f"图形验证码限流检查失败，拒绝请求: {exc}")
+        return ApiResponse(success=False, message="服务暂时不可用，请稍后再试")
+    if not rate_limit.allowed:
+        return ApiResponse(success=False, message="请求过于频繁，请稍后再试")
+
     try:
         cleanup_expired_captcha()
-        
+        # 限制内存存储规模：先清理过期项；若仍达到上限则按最旧（最早过期）淘汰，
+        # 避免大量 session_id 请求导致内存被耗尽。
+        if session_id not in captcha_store and len(captcha_store) >= MAX_CAPTCHA_STORE_SIZE:
+            _enforce_captcha_store_limit()
+
         # 生成验证码
         captcha_text = generate_captcha_text()
         captcha_image = generate_captcha_image(captcha_text)
@@ -318,19 +392,20 @@ async def generate_captcha(request: CaptchaRequest) -> ApiResponse:
             )
         
         # 保存验证码（5分钟有效）
-        captcha_store[request.session_id] = {
+        captcha_store[session_id] = {
             "code": captcha_text.upper(),
-            "expires_at": time.time() + 300
+            "expires_at": time.time() + 300,
+            "fail_count": 0,
         }
         
-        logger.info(f"生成图形验证码: session_id={request.session_id}")
+        logger.info(f"生成图形验证码: session_id={session_id}")
         
         return ApiResponse(
             success=True,
             message="图形验证码生成成功",
             data={
                 "captcha_image": captcha_image,
-                "session_id": request.session_id
+                "session_id": session_id
             }
         )
         
@@ -364,6 +439,14 @@ async def verify_captcha(request: VerifyCaptchaRequest) -> ApiResponse:
             )
         
         if stored["code"] != request.captcha_code.upper():
+            # 记录失败次数，达到阈值即作废，防止无限暴力尝试
+            stored["fail_count"] = int(stored.get("fail_count", 0)) + 1
+            if stored["fail_count"] >= MAX_CAPTCHA_ATTEMPTS:
+                del captcha_store[request.session_id]
+                return ApiResponse(
+                    success=False,
+                    message="验证码错误次数过多，请重新获取验证码"
+                )
             return ApiResponse(
                 success=False,
                 message="验证码错误"
@@ -404,6 +487,35 @@ async def send_email_verification_code(
     client_ip = get_client_ip(http_request)
 
     try:
+        # 按客户端 IP 滑动窗口限流，防止验证码接口被刷导致邮件滥发。
+        # Redis 不可用时 fail-closed 拒绝请求（与限流工具约定一致）。
+        try:
+            rate_limit = await check_sliding_window_limit(
+                "captcha:send_email_code:ip",
+                client_ip or "unknown",
+                window_seconds=EMAIL_CODE_IP_RATE_LIMIT_WINDOW_SECONDS,
+                max_requests=EMAIL_CODE_IP_RATE_LIMIT_MAX_REQUESTS,
+            )
+        except Exception as exc:
+            logger.error(f"邮箱验证码发送限流检查失败，拒绝请求: {exc}")
+            return ApiResponse(
+                success=False,
+                message="请求过于频繁，请稍后再试"
+            )
+        if not rate_limit.allowed:
+            await record_email_log(
+                recipient_email=request.email,
+                trigger_operation=trigger_operation,
+                success=False,
+                owner_id=None,
+                client_ip=client_ip,
+                result_message="请求过于频繁，请稍后再试",
+            )
+            return ApiResponse(
+                success=False,
+                message="请求过于频繁，请稍后再试"
+            )
+
         cleanup_expired_email_codes()
         # 触发用户（用于邮件日志），先置空，后续按类型补充
         existing_user = None
@@ -446,51 +558,21 @@ async def send_email_verification_code(
                     return ApiResponse(success=False, message=geetest_msg)
 
         # 根据类型检查邮箱
-        if request.type == "register":
-            existing_user = await user_service.get_by_email(request.email)
-            if existing_user:
-                await record_email_log(
-                    recipient_email=request.email,
-                    trigger_operation=trigger_operation,
-                    success=False,
-                    owner_id=existing_user.id,
-                    client_ip=client_ip,
-                    result_message="该邮箱已被注册",
-                )
-                return ApiResponse(
-                    success=False,
-                    message="该邮箱已被注册"
-                )
-        elif request.type == "login":
-            existing_user = await user_service.get_by_email(request.email)
-            if not existing_user:
-                await record_email_log(
-                    recipient_email=request.email,
-                    trigger_operation=trigger_operation,
-                    success=False,
-                    owner_id=None,
-                    client_ip=client_ip,
-                    result_message="该邮箱未注册",
-                )
-                return ApiResponse(
-                    success=False,
-                    message="该邮箱未注册"
-                )
-        elif request.type == "reset_password":
-            existing_user = await user_service.get_by_email(request.email)
-            if not existing_user:
-                await record_email_log(
-                    recipient_email=request.email,
-                    trigger_operation=trigger_operation,
-                    success=False,
-                    owner_id=None,
-                    client_ip=client_ip,
-                    result_message="该邮箱未注册",
-                )
-                return ApiResponse(
-                    success=False,
-                    message="该邮箱未注册"
-                )
+        existing_user = await user_service.get_by_email(request.email)
+        if request.type == "register" and existing_user:
+            await record_email_log(
+                recipient_email=request.email,
+                trigger_operation=trigger_operation,
+                success=False,
+                owner_id=existing_user.id,
+                client_ip=client_ip,
+                result_message="该邮箱已被注册",
+            )
+            return ApiResponse(
+                success=False,
+                message="该邮箱已被注册"
+            )
+        # login / reset_password：邮箱是否已注册不对外暴露，未注册时的响应与成功完全一致（见下方发送前判断）
         
         # 检查发送频率（1分钟内只能发送一次）
         stored = email_code_store.get(request.email)
@@ -510,7 +592,11 @@ async def send_email_verification_code(
         
         # 生成验证码
         code = generate_verification_code()
-        
+
+        # 限制内存存储规模：达到上限时按最旧（最早过期）淘汰，防止大量邮箱请求耗尽内存
+        if request.email not in email_code_store and len(email_code_store) >= MAX_EMAIL_CODE_STORE_SIZE:
+            _enforce_email_code_store_limit()
+
         # 保存验证码（5分钟有效）
         email_code_store[request.email] = {
             "code": code,
@@ -518,6 +604,28 @@ async def send_email_verification_code(
             "expires_at": time.time() + 300
         }
         
+        # login / reset_password：邮箱是否已注册不对外暴露；register 类型保持原行为
+        hide_registration = request.type != "register"
+        success_message = (
+            _UNIFORM_EMAIL_CODE_SENT_MESSAGE if hide_registration else "验证码已发送到您的邮箱，请查收"
+        )
+
+        if hide_registration and existing_user is None:
+            # login / reset_password 且邮箱未注册：上面的验证码只为让限频、校验行为与
+            # 已注册邮箱保持一致而生成，从不发出。这里不发送邮件，对外返回与成功完全相同的响应。
+            await record_email_log(
+                recipient_email=request.email,
+                trigger_operation=trigger_operation,
+                success=False,
+                owner_id=None,
+                client_ip=client_ip,
+                result_message="邮箱未注册，按防枚举策略返回统一响应，未发送验证码",
+            )
+            # 拉平与真实发信（SMTP）的耗时分布，防计时枚举：
+            # 未注册邮箱不发码，若立即返回，会因缺少发送耗时形成稳定时间差
+            await asyncio.sleep(random.uniform(0.3, 1.2))
+            return ApiResponse(success=True, message=success_message)
+
         # 发送邮件
         from app.modules.notifications.services.email import send_verification_code_email
         success, message = await send_verification_code_email(
@@ -540,7 +648,7 @@ async def send_email_verification_code(
         
         return ApiResponse(
             success=True,
-            message="验证码已发送到您的邮箱，请查收"
+            message=success_message
         )
         
     except Exception as e:
@@ -641,12 +749,13 @@ async def slider_solve(
 
     # 校验秘钥是否存在（个人设置中的用户秘钥），并查出用户名
     try:
-        result = await db.execute(select(User).where(User.secret_key == secret_key))
+        user = await get_user_by_secret_key(db, secret_key)
     except Exception as exc:
         logger.error(f"校验远程过滑块调用秘钥失败: {exc}")
         return ApiResponse(success=False, message="校验远程过滑块调用秘钥失败，请稍后重试")
-    user = result.scalar_one_or_none()
     if not user:
+        return ApiResponse(success=False, message="无效的秘钥")
+    if user.status != UserStatus.ACTIVE:
         return ApiResponse(success=False, message="无效的秘钥")
 
     url = (request.url or "").strip()
@@ -746,6 +855,13 @@ async def test_remote_slider_solve(
     """
     import aiohttp
 
+    from common.utils.net.safe_http import (
+        ensure_not_redirected,
+        pinned_aiohttp_session,
+        read_aiohttp_text_limited,
+        resolve_public_target,
+    )
+
     url = (request.url or "").strip()
     if not url:
         return ApiResponse(success=False, message="请先填写远程服务URL")
@@ -783,10 +899,13 @@ async def test_remote_slider_solve(
         len(payload["secret_key"]),
     )
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
-            async with session.post(url, json=payload, headers=request_headers) as resp:
+        # 固定 IP 连接已校验公网地址，不跟随重定向，响应体受限读取（64KB）
+        target = await resolve_public_target(url, "远程过滑块服务")
+        async with pinned_aiohttp_session(target, timeout=aiohttp.ClientTimeout(total=10)) as session:
+            async with session.post(url, json=payload, headers=request_headers, allow_redirects=False) as resp:
+                ensure_not_redirected(resp.status, resp.headers, "远程过滑块服务", request_url=url)
                 # 打印远程服务原始返回（状态码 + 文本）
-                raw_text = await resp.text()
+                raw_text = await read_aiohttp_text_limited(resp, 64 * 1024)
                 # 远程服务可能回显请求体中的秘钥或 Cookie，日志只保留状态和长度。
                 logger.info(
                     "[过滑块测试] 远程响应 status={} body_length={}",

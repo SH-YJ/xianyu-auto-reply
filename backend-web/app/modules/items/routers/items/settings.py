@@ -35,6 +35,7 @@ from app.modules.items.services.item import ItemService
 from app.modules.items.services.item_auto_relist import ItemAutoRelistService
 from app.modules.items.services.selectable_item import SelectableItemService
 from app.modules.items.services.xianyu_item_edit import edit_seller_item, fetch_seller_item_edit_detail
+from common.utils.account.cookie_refresh import save_account_cookies_delta
 
 logger = logging.getLogger(__name__)
 
@@ -290,10 +291,11 @@ async def update_seller_item(
             )
         return ApiResponse(success=False, message=result.get("message", "商品编辑失败"))
 
-    # mtop 令牌刷新可能返回合并后的 Cookie，后续同步必须继续使用该账号的新 Cookie
+    # mtop 令牌刷新可能返回合并后的 Cookie：只把变化的字段合并写回数据库，
+    # 内存账号对象同步为合并结果且不标记为脏，后续同步继续使用该账号的新 Cookie
     refreshed_cookies = result.get("cookies_str")
     if refreshed_cookies:
-        account.cookie = refreshed_cookies
+        await save_account_cookies_delta(account, refreshed_cookies)
 
     # 平台编辑成功后重新同步该账号商品，保证本地列表与平台一致
     message = result.get("message") or "商品编辑成功"

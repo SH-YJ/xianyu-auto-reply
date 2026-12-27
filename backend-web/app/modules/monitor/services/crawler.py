@@ -169,9 +169,12 @@ class GoofishCrawlManager:
                 if not bool(job.enabled):
                     return GoofishRunOnceResult(success=False, error="job_disabled").__dict__
                 
-                # 查询账号
+                # 查询账号（只允许使用任务所属用户自己的账号）
                 account_result = await session.execute(
-                    select(XYAccount).where(XYAccount.account_id == job.cookie_id)
+                    select(XYAccount).where(
+                        XYAccount.account_id == job.cookie_id,
+                        XYAccount.owner_id == owner_id,
+                    )
                 )
                 account = account_result.scalars().first()
                 

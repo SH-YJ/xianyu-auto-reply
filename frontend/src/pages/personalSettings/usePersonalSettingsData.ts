@@ -3,6 +3,7 @@ import { useState, useEffect } from 'react'
 import { getUserSetting, updateUserSetting, createCardSecretKey, changePassword, getDockCode, resetDockCode, getSecretKey, resetSecretKey, getSystemSettings, getCurrentUserProfile } from '@/api/system/settings'
 import { useUIStore } from '@/store/uiStore'
 import { useAuthStore } from '@/store/authStore'
+import { logout as apiLogout } from '@/api/auth/auth'
 
 // 余额设置的 key
 const BALANCE_KEY = 'balance'
@@ -306,8 +307,8 @@ export function usePersonalSettingsData() {
       addToast({ type: 'warning', message: '两次输入的密码不一致' })
       return
     }
-    if (newPassword.length < 6) {
-      addToast({ type: 'warning', message: '新密码长度不能少于6位' })
+    if (newPassword.length < 8) {
+      addToast({ type: 'warning', message: '新密码长度不能少于8位' })
       return
     }
     try {
@@ -320,8 +321,15 @@ export function usePersonalSettingsData() {
         setConfirmPassword('')
         // 延迟1秒后退出登录
         setTimeout(() => {
-          clearAuth()
-          window.location.href = '/login'
+          void (async () => {
+            try {
+              await apiLogout()
+            } catch {
+              // 服务端撤销失败也继续本地清理
+            }
+            clearAuth()
+            window.location.href = '/login'
+          })()
         }, 1000)
       } else {
         addToast({ type: 'error', message: result.message || '密码修改失败' })

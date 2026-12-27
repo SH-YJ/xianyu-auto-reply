@@ -17,6 +17,7 @@ import { useRouter } from 'expo-router';
 import { Card, Button, Input, Loading, FormModal, Badge } from '@/components/ui';
 import { colors, spacing, typography, radius } from '@/lib/theme';
 import { useAuthStore } from '@/stores/auth';
+import { logout as apiLogout } from '@/api/wrappers/auth';
 import {
   changePassword,
   recharge,
@@ -244,8 +245,8 @@ export default function PersonalSettingsScreen() {
       Alert.alert('提示', '请填写完整的密码信息');
       return;
     }
-    if (newPwd.length < 6) {
-      Alert.alert('提示', '新密码至少 6 位');
+    if (newPwd.length < 8) {
+      Alert.alert('提示', '新密码至少 8 位');
       return;
     }
     if (newPwd !== confirmPwd) {
@@ -265,6 +266,11 @@ export default function PersonalSettingsScreen() {
         setNewPwd('');
         setConfirmPwd('');
         // 修改密码后 token 可能失效，跳转登录
+        try {
+          await apiLogout();
+        } catch {
+          // 服务端撤销失败也继续本地清理
+        }
         await useAuthStore.getState().logout();
         router.replace('/(onboarding)/login');
       } else {
@@ -573,7 +579,7 @@ export default function PersonalSettingsScreen() {
             <Input
               value={newPwd}
               onChangeText={setNewPwd}
-              placeholder="至少 6 位"
+              placeholder="至少 8 位"
               secureTextEntry={!showPwd}
               autoCapitalize="none"
               autoCorrect={false}

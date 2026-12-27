@@ -112,8 +112,8 @@ export function ForgotPassword() {
       return
     }
 
-    if (newPassword.length < 6) {
-      addToast({ type: 'error', message: '密码长度不能少于6位' })
+    if (newPassword.length < 8) {
+      addToast({ type: 'error', message: '密码长度不能少于8位' })
       return
     }
 
@@ -334,7 +334,7 @@ export function ForgotPassword() {
                       <Input.Password
                         value={newPassword}
                         onChange={(e) => setNewPassword(e.target.value)}
-                        placeholder="请输入新密码（至少6位）"
+                        placeholder="请输入新密码（至少8位）"
                         className="pl-9" visible={showPassword} onVisibleChange={setShowPassword} />
                     </div>
                   </Form.Item>

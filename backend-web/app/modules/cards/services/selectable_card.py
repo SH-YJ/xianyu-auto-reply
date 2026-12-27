@@ -57,12 +57,15 @@ class SelectableCardService:
     def _dock_conditions(self, user_id: Optional[int], search: str, general_only: bool = False) -> List[Any]:
         """构建对接卡券查询条件
 
-        - 仅启用（status=True）的对接记录
+        - 仅启用（status=True 且未被上级锁定）的对接记录
         - owner 作用域
         - 去重：card_id 不在本人自有卡券集合内（与前端历史行为一致）
         - 搜索：对接名称 或 卡券名称
         """
-        conds: List[Any] = [DockRecord.status == True]  # noqa: E712
+        conds: List[Any] = [
+            DockRecord.status == True,  # noqa: E712
+            DockRecord.owner_disabled == False,  # noqa: E712
+        ]
         if user_id is not None:
             conds.append(DockRecord.user_id == user_id)
         # 去重：对接记录引用的 card_id 若已是本人自有卡券，则不重复展示

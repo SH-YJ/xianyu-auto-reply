@@ -403,6 +403,84 @@ export const deleteQuickPhrase = async (id: number): Promise<{ success: boolean;
   return res
 }
 
+// ==================== 购买前聊天记录导出 ====================
+
+/** 导出任务进度 */
+export interface ChatExportStatus {
+  taskId: string
+  status: 'running' | 'completed' | 'failed'
+  phase: string
+  conversationsTotal: number
+  conversationsDone: number
+  messagesCollected: number
+  pagesFetched: number
+  message: string
+  fileName: string
+}
+
+/** 启动购买前聊天记录导出任务（时间段按北京时间解析） */
+export const startChatExport = async (
+  accountId: string,
+  itemId: string,
+  startTime: string,
+  endTime: string,
+): Promise<{ success: boolean; message?: string; data?: { taskId: string } }> => {
+  return post<{ success: boolean; message?: string; data: { taskId: string } }>(
+    `${PREFIX}/export-pre-purchase/${accountId}`,
+    { item_id: itemId, start_time: startTime, end_time: endTime },
+  )
+}
+
+/** 查询导出任务进度（前端轮询） */
+export const getChatExportStatus = async (
+  accountId: string,
+  taskId: string,
+): Promise<ChatExportStatus | null> => {
+  const res = await get<{ success: boolean; message?: string; data: ChatExportStatus }>(
+    `${PREFIX}/export-pre-purchase/status/${accountId}/${taskId}`,
+  )
+  if (!res.success) throw new Error(res.message || '查询导出进度失败')
+  return res.data
+}
+
+/**
+ * 下载导出的 Excel 文件（fetch → Blob，避免 axios 拦截器处理二进制流）
+ * 返回文件 Blob 与后端生成的展示文件名（Content-Disposition 解析，取不到时兜底）
+ */
+export const downloadChatExport = async (
+  accountId: string,
+  taskId: string,
+): Promise<{ blob: Blob; fileName: string }> => {
+  const token = localStorage.getItem('auth_token')
+  const response = await fetch(
+    `${PREFIX}/export-pre-purchase/download/${encodeURIComponent(accountId)}/${encodeURIComponent(taskId)}`,
+    { headers: token ? { Authorization: `Bearer ${token}` } : undefined },
+  )
+  if (!response.ok) {
+    // 业务错误体为 JSON（ApiResponse），解析出 message 提示
+    let message = `下载失败（HTTP ${response.status}）`
+    try {
+      const body = await response.json()
+      if (body?.message) message = body.message
+    } catch {
+      // 非 JSON 错误体，保留默认提示
+    }
+    throw new Error(message)
+  }
+  // 文件名按 RFC 5987 编码在 filename*=UTF-8''... 中
+  let fileName = `购买前聊天记录_${taskId.slice(0, 8)}.xlsx`
+  const disposition = response.headers.get('Content-Disposition') || ''
+  const match = /filename\*=UTF-8''([^;]+)/i.exec(disposition)
+  if (match?.[1]) {
+    try {
+      fileName = decodeURIComponent(match[1])
+    } catch {
+      // 编码异常时使用兜底名
+    }
+  }
+  return { blob: await response.blob(), fileName }
+}
+
 // ==================== WebSocket 实时推送 ====================
 
 /** WebSocket 推送消息（新消息事件 / 已读回执） */

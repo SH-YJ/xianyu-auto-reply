@@ -19,7 +19,7 @@ from common.services.notifications.im_token_api import extract_im_access_token, 
 from common.services.accounts.token_renewal_cache_service import mark_token_cache_expired, upsert_token_cache
 from common.services.accounts.token_api_mode import get_token_api_mode_label, load_token_api_mode
 from common.services.accounts.token_request_lock import TokenRequestLockError, token_request_lock
-from common.utils.account.cookie_refresh import merge_cookies, update_account_cookies_in_db
+from common.utils.account.cookie_refresh import apply_cookie_updates_to_account, merge_cookies
 from common.utils.temporal.time_utils import get_beijing_now_naive
 from common.utils.xianyu.xianyu_utils import trans_cookies
 from .im_transport import REQUEST_TIMEOUT
@@ -216,16 +216,16 @@ class ImTokenMixin:
                 logger.info(f"【{self.account_id}】已更新远程接口返回的Device ID")
             result = api_result.response_json
 
-            # Token 接口下发的 Cookie 统一写回账号。
+            # Token 接口下发的 Cookie 字段增量在行锁保护下合并写回数据库，并以合并结果同步内存。
             new_cookies = api_result.response_cookies
             if new_cookies:
-                merged_str = merge_cookies(self.cookies_str, new_cookies)
+                merged_str, cookie_saved = await apply_cookie_updates_to_account(
+                    self.account_id,
+                    self.cookies_str,
+                    new_cookies,
+                )
                 self.cookies_str = merged_str
                 self.cookies = trans_cookies(merged_str)
-                cookie_saved = await update_account_cookies_in_db(
-                    self.account_id,
-                    merged_str,
-                )
                 if cookie_saved:
                     logger.info(
                         f"【{self.account_id}】已合并Token接口下发的 "
@@ -371,21 +371,22 @@ class ImTokenMixin:
             return False
 
         if new_cookies:
-            # 合并过滑块返回的Cookie（主要为 x5sec 等风控字段）并写回内存与数据库
-            merged_cookies = {**self.cookies, **new_cookies}
-            merged_cookies_str = "; ".join(
-                f"{key}={value}" for key, value in merged_cookies.items()
-            )
-            if not cookie_saved_by_websocket:
-                saved = await update_account_cookies_in_db(
+            if cookie_saved_by_websocket:
+                # WebSocket 端已把过滑块的 Cookie 合并写回数据库：这里只在内存中叠加本次返回的字段
+                merged_cookies_str = merge_cookies(self.cookies_str, new_cookies)
+            else:
+                # 过滑块返回的 Cookie（主要为 x5sec 等风控字段）在行锁保护下合并写回数据库，
+                # 并以合并结果同步内存（不再用内存整串覆盖数据库）
+                merged_cookies_str, saved = await apply_cookie_updates_to_account(
                     self.account_id,
-                    merged_cookies_str,
+                    self.cookies_str,
+                    new_cookies,
                 )
                 if not saved:
                     logger.error(f"【{self.account_id}】过滑块Cookie合并写回数据库失败")
                     return False
-            self.cookies = merged_cookies
             self.cookies_str = merged_cookies_str
+            self.cookies = trans_cookies(merged_cookies_str)
             logger.info(
                 f"【{self.account_id}】过滑块成功，已合并 {len(new_cookies)} 个Cookie，"
                 f"数据库写入方={'WebSocket端' if cookie_saved_by_websocket else '聊天端'}"

@@ -9,7 +9,13 @@ from app.api import deps
 from common.models.user import User
 from common.schemas.ai_reply import AIModelListRequest, AIReplySettings, AIReplySettingsUpdate
 from common.schemas.common import ApiResponse
-from common.services.ai.ai_provider_service import fetch_ai_model_list, resolve_vision_flag, test_ai_connection
+from common.services.ai.ai_provider_service import (
+    clean_ai_text,
+    fetch_ai_model_list,
+    resolve_vision_flag,
+    test_ai_connection,
+)
+from common.services.ai.ai_url_validation import ensure_public_http_url
 from common.utils.crypto.secret_crypto import should_keep_value
 from common.utils.crypto.auth_scope import resolve_owner_scope
 from app.modules.accounts.services.account import AccountService
@@ -17,6 +23,24 @@ from app.modules.chat.services.ai_reply import AIReplySettingsService
 
 router = APIRouter(tags=["ai"])
 test_router = APIRouter(prefix="/ai-reply-test", tags=["ai"])
+
+
+async def _validate_update_base_url(update_data: dict) -> str | None:
+    """保存 AI 回复设置前校验 base_url 为公网 http/https 地址（防 SSRF）
+
+    Returns:
+        校验通过（或本次未修改 base_url/为空）返回 None，否则返回中文错误信息。
+    """
+    if "base_url" not in update_data:
+        return None
+    base_url = clean_ai_text(update_data.get("base_url"))
+    if not base_url:
+        return None
+    try:
+        await ensure_public_http_url(base_url, "AI接口地址")
+    except ValueError as exc:
+        return str(exc)
+    return None
 
 
 @router.get("", response_model=dict[str, AIReplySettings])
@@ -118,6 +142,9 @@ async def update_ai_reply_settings(
         update_data = payload.model_dump(exclude_unset=True)
         if not update_data:
             return ApiResponse(success=False, message="请至少填写一个修改项")
+        base_url_error = await _validate_update_base_url(update_data)
+        if base_url_error:
+            return ApiResponse(success=False, message=base_url_error)
         await ai_service.update_settings(account, update_data)
     except ValueError as e:
         return ApiResponse(success=False, message=str(e))
@@ -142,6 +169,9 @@ async def bulk_update_ai_settings(
             update_data = payload.model_dump(exclude_unset=True)
             if not update_data:
                 continue
+            base_url_error = await _validate_update_base_url(update_data)
+            if base_url_error:
+                return ApiResponse(success=False, message=base_url_error)
             await ai_service.update_settings(account, update_data)
         except ValueError as e:
             return ApiResponse(success=False, message=str(e))

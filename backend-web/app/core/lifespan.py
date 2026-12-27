@@ -81,12 +81,14 @@ async def lifespan(app: FastAPI):
     except Exception:
         logger.exception("恢复数据库备份删除中断时遗留的暂存文件失败")
     
-    # 自检 JWT 密钥：弱/默认值时自动生成强随机密钥并持久化（源码启动兜底）
+    # 自检 JWT 密钥：从数据库加载或生成强随机密钥并写回配置。
+    # 失败时必须阻止启动：不能退回配置默认值签发/验签（空或弱密钥可被用于伪造任意用户令牌）。
     try:
         from app.modules.auth.services.jwt_secret import ensure_jwt_secret_key
         await ensure_jwt_secret_key(settings)
     except Exception as e:
-        logger.error(f"JWT 密钥自检失败: {e}")
+        logger.error(f"JWT 密钥初始化失败，服务退出: {e}")
+        raise
 
     # 初始化服务间 API 令牌，多个服务通过数据库共享同一令牌。
     try:
@@ -102,6 +104,13 @@ async def lifespan(app: FastAPI):
         await mark_stale_running_failed()
     except Exception as e:
         logger.error(f"AI铺货任务自检失败: {e}")
+
+    # 清理重启前遗留的聊天记录导出临时文件（含买家个人数据，超保留期即删）
+    try:
+        from app.modules.chat.services.chat_new.chat_export_service import _cleanup_stale_files
+        _cleanup_stale_files()
+    except Exception as e:
+        logger.error(f"清理聊天导出临时文件失败: {e}")
 
     # 从数据库加载日志保留天数配置
     from common.utils.system.logging_utils import apply_db_log_retention, run_db_log_retention_sync

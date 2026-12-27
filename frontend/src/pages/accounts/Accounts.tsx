@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Tag } from '@/components/common/display/Tag'
 import { Input } from '@/components/common/form/Input'
 import { Button } from '@/components/common/form/Button'
@@ -160,8 +160,12 @@ export function Accounts() {
   // 是否管理员：管理员可查看全量账号，需展示账号所属用户列
   const isAdmin = Boolean(user?.is_admin)
 
+  // 列表请求序号：过期响应不覆盖最新列表、不提前复位 loading
+  const accountsRequestSeqRef = useRef(0)
+
   const loadAccounts = async (page: number = pagination.page, pageSize: number = pagination.pageSize, currentFilters: AccountFilters = filters) => {
     if (!_hasHydrated || !isAuthenticated || !token) return
+    const seq = ++accountsRequestSeqRef.current
     try {
       setAccountsLoading(true)
       
@@ -185,6 +189,7 @@ export function Accounts() {
       }
 
       const result = await getAccountDetailsPaginated(page, pageSize, filterParams)
+      if (seq !== accountsRequestSeqRef.current) return
 
       setAccounts(result.data)
       setSelectedAccountIds(prev => prev.filter(accountId => result.data.some(account => account.id === accountId)))
@@ -195,10 +200,13 @@ export function Accounts() {
         totalPages: result.total_pages,
       })
     } catch {
+      if (seq !== accountsRequestSeqRef.current) return
       addToast({ type: 'error', message: '加载账号列表失败' })
     } finally {
-      setAccountsLoading(false)
-      setLoading(false)
+      if (seq === accountsRequestSeqRef.current) {
+        setAccountsLoading(false)
+        setLoading(false)
+      }
     }
   }
 

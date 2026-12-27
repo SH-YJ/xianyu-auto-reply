@@ -15,6 +15,12 @@ from uuid import uuid4
 import aiohttp
 from loguru import logger
 
+from common.utils.net.safe_http import (
+    pinned_aiohttp_session,
+    read_aiohttp_limited,
+    resolve_public_target,
+)
+
 _REMOTE_IMAGE_TIMEOUT = aiohttp.ClientTimeout(total=60)
 _TEMP_UPLOAD_DIR = Path(tempfile.gettempdir()) / "xianyu_publish_images"
 _CONTENT_TYPE_SUFFIX_MAP = {
@@ -44,10 +50,15 @@ def _guess_image_suffix(url: str, content_type: str) -> str:
 
 async def download_remote_image(url: str) -> str:
     """下载远程图片到公共临时目录并返回本地路径。"""
-    async with aiohttp.ClientSession(timeout=_REMOTE_IMAGE_TIMEOUT) as session:
-        async with session.get(url) as response:
+    # 发布图片 URL 由用户提供：解析并固定到公网 IP（防 SSRF / DNS 重绑定）
+    try:
+        target = await resolve_public_target(url, "图片地址")
+    except ValueError as exc:
+        raise ValueError(f"远程图片地址不合法：{exc}") from exc
+    async with pinned_aiohttp_session(target, timeout=_REMOTE_IMAGE_TIMEOUT) as session:
+        async with session.get(url, allow_redirects=False) as response:
             response.raise_for_status()
-            content = await response.read()
+            content = await read_aiohttp_limited(response, 10 * 1024 * 1024)
             if not content:
                 raise ValueError("远程图片内容为空")
             content_type = (response.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()

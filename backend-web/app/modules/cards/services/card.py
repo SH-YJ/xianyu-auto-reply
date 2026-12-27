@@ -13,6 +13,13 @@ from common.models.card import Card
 from common.models.card_item_relation import CardItemRelation
 from common.services.cards.card_matcher import CardMatcher, card_spec_group
 from common.utils.api.response_field import extract_card_api_response_content
+from common.utils.net.safe_http import (
+    TEXT_RESPONSE_MAX_BYTES,
+    describe_http_exception,
+    pinned_httpx_client,
+    read_httpx_limited,
+    resolve_public_target,
+)
 
 
 from common.utils.temporal.time_utils import safe_isoformat
@@ -299,7 +306,7 @@ class CardService:
             item_id: 商品ID
         """
         matcher = CardMatcher(self.session)
-        return await matcher.get_all_cards_by_item_id(item_id)
+        return await matcher.get_all_cards_by_item_id(item_id, user_id)
 
     async def get_cards_by_item_id_and_spec(
         self,
@@ -320,46 +327,53 @@ class CardService:
         matcher = CardMatcher(self.session)
         return await matcher.get_cards_by_item_id(item_id, spec_name, spec_value)
 
-    async def batch_clear_item_relations(self, item_ids: List[str]) -> int:
+    async def batch_clear_item_relations(self, item_ids: List[str], user_id: int | None = None) -> int:
         """批量清空商品的卡券关联关系（不删除卡券本身）
         
         Args:
             item_ids: 商品ID列表
+            user_id: 用户ID；非 None 时只清空该用户的关联
             
         Returns:
             删除的关联记录总数
         """
         matcher = CardMatcher(self.session)
-        removed = await matcher.batch_delete_relations_by_item_ids(item_ids)
+        removed = await matcher.batch_delete_relations_by_item_ids(item_ids, user_id)
         await self.session.commit()
         return removed
 
-    async def delete_card_item_relation(self, card_id: int, item_id: str) -> bool:
+    async def delete_card_item_relation(
+        self,
+        card_id: int,
+        item_id: str,
+        user_id: int | None = None,
+    ) -> bool:
         """删除指定卡券与指定商品的关联关系
         
         Args:
             card_id: 卡券ID
             item_id: 商品ID
+            user_id: 用户ID；非 None 时校验归属
             
         Returns:
             是否成功删除
         """
         matcher = CardMatcher(self.session)
-        success = await matcher.delete_relation_by_card_and_item(card_id, item_id)
+        success = await matcher.delete_relation_by_card_and_item(card_id, item_id, user_id)
         await self.session.commit()
         return success
 
     async def update_item_card_relations(
         self,
         item_id: str,
-        user_id: int,
+        user_id: int | None,
         card_relations: List[Dict[str, Any]],
     ) -> Dict[str, int]:
         """更新商品关联的卡券列表（先删旧关联再插新关联）
         
         Args:
             item_id: 商品ID
-            user_id: 用户ID
+            user_id: 用户ID；None 表示管理员作用域
             card_relations: 卡券关联列表，每个元素含 card_id, source, dock_record_id
             
         Returns:
@@ -621,7 +635,15 @@ class CardService:
 
         if use_no_logistics_form and card_type != "text":
             raise ValueError("无需邮寄表单发货仅支持固定文字卡券")
-        
+
+        # 团购券码卡：创建前校验卡池归属并归一卡池参数（与 update_card 保持一致）
+        resolved_pool_account_id = None
+        resolved_pool_item_id = None
+        if card_type == 'group_buy':
+            resolved_pool_account_id, resolved_pool_item_id, _ = await self._resolve_group_buy_pool(
+                user_id, pool_account_id, pool_item_id, pool_item_title
+            )
+
         card = Card(
             user_id=user_id,
             name=name,
@@ -644,18 +666,18 @@ class CardService:
             spec_name=spec_name,
             spec_value=spec_value,
             low_stock_threshold=max(0, int(low_stock_threshold or 0)),
-            pool_account_id=pool_account_id if card_type == 'group_buy' else None,
-            pool_item_id=pool_item_id if card_type == 'group_buy' else None,
+            pool_account_id=resolved_pool_account_id,
+            pool_item_id=resolved_pool_item_id,
         )
         self.session.add(card)
         await self.session.flush()
-        if card_type == 'group_buy' and pool_item_id:
+        if card_type == 'group_buy' and resolved_pool_item_id:
             from sqlalchemy import text as _text
             await self.session.execute(_text("""
                 INSERT IGNORE INTO xy_card_item_relations
                     (user_id, card_id, item_id, source, dock_record_id, created_at, updated_at)
                 VALUES (:uid, :cid, :iid, 'own', 0, NOW(), NOW())
-            """), {"uid": user_id, "cid": card.id, "iid": pool_item_id})
+            """), {"uid": user_id, "cid": card.id, "iid": resolved_pool_item_id})
         await self.session.commit()
         await self.session.refresh(card)
         return card.id
@@ -738,12 +760,19 @@ class CardService:
 
     async def delete_card(self, card_id: int, user_id: int) -> bool:
         """删除卡券（同时删除关联表记录）"""
-        # 先删除关联表记录
+        # 先确认卡券属于当前用户，不属于时不删除任何关联记录
+        owned = (await self.session.execute(
+            select(Card.id).where(Card.id == card_id, Card.user_id == user_id)
+        )).first()
+        if not owned:
+            return False
+
+        # 再删除关联表记录
         matcher = CardMatcher(self.session)
-        rel_count = await matcher.delete_relations_by_card_id(card_id)
+        rel_count = await matcher.delete_relations_by_card_id(card_id, user_id)
         if rel_count > 0:
             logger.info(f"删除卡券 {card_id} 的 {rel_count} 条关联记录")
-        
+
         stmt = delete(Card).where(Card.id == card_id, Card.user_id == user_id)
         result = await self.session.execute(stmt)
         await self.session.commit()
@@ -751,14 +780,26 @@ class CardService:
 
     async def batch_delete_cards(self, card_ids: List[int], user_id: int) -> int:
         """批量删除卡券（同时删除关联表记录）"""
+        if not card_ids:
+            return 0
+        # 只处理属于当前用户的卡券，避免删除他人卡券的关联记录
+        owned_ids = [
+            row[0]
+            for row in (await self.session.execute(
+                select(Card.id).where(Card.id.in_(card_ids), Card.user_id == user_id)
+            )).all()
+        ]
+        if not owned_ids:
+            return 0
+
         # 先批量删除关联表记录
         matcher = CardMatcher(self.session)
-        for card_id in card_ids:
-            rel_count = await matcher.delete_relations_by_card_id(card_id)
+        for card_id in owned_ids:
+            rel_count = await matcher.delete_relations_by_card_id(card_id, user_id)
             if rel_count > 0:
                 logger.info(f"删除卡券 {card_id} 的 {rel_count} 条关联记录")
-        
-        stmt = delete(Card).where(Card.id.in_(card_ids), Card.user_id == user_id)
+
+        stmt = delete(Card).where(Card.id.in_(owned_ids), Card.user_id == user_id)
         result = await self.session.execute(stmt)
         await self.session.commit()
         return result.rowcount
@@ -800,6 +841,9 @@ class CardService:
         """
         if use_no_logistics_form and card_type != "text":
             raise ValueError("无需邮寄表单发货仅支持固定文字卡券")
+        if card_type == "group_buy":
+            # 批量保存接口不接收卡池参数，无法校验卡池归属，禁止创建团购券码卡
+            raise ValueError("团购券码卡券请通过新建卡券接口配置券码卡池")
 
         # 1. 创建卡券（商品绑定走关联表）
         card = Card(
@@ -844,14 +888,14 @@ class CardService:
 
     async def batch_bind_cards_to_items(
         self,
-        user_id: int,
+        user_id: int | None,
         card_ids: List[int],
         item_ids: List[str],
     ) -> Dict[str, int]:
         """批量绑定卡券到商品（通过关联表，不再复制卡券）
         
         Args:
-            user_id: 用户ID
+            user_id: 用户ID；None 表示管理员作用域
             card_ids: 卡券ID列表
             item_ids: 商品ID列表
             
@@ -866,14 +910,14 @@ class CardService:
     async def update_card_item_relations(
         self,
         card_id: int,
-        user_id: int,
+        user_id: int | None,
         item_ids: List[str],
     ) -> Dict[str, int]:
         """更新卡券的商品关联关系
         
         Args:
             card_id: 卡券ID
-            user_id: 用户ID
+            user_id: 用户ID；None 表示管理员作用域
             item_ids: 新的商品ID列表
             
         Returns:
@@ -884,17 +928,18 @@ class CardService:
         await self.session.commit()
         return result
 
-    async def get_card_item_ids(self, card_id: int) -> List[str]:
+    async def get_card_item_ids(self, card_id: int, user_id: int | None = None) -> List[str]:
         """获取卡券关联的商品ID列表
         
         Args:
             card_id: 卡券ID
+            user_id: 用户ID；非 None 时要求卡券属于该用户
             
         Returns:
             商品ID列表
         """
         matcher = CardMatcher(self.session)
-        return await matcher.get_card_item_ids(card_id)
+        return await matcher.get_card_item_ids(card_id, user_id)
 
     def _card_to_dict(self, card: Card) -> Dict[str, Any]:
         """将卡券对象转换为字典（包含关联商品，需要预加载item_relations）"""
@@ -1160,32 +1205,37 @@ class CardService:
             API返回的内容或None
         """
         try:
-            import httpx
-            
             if not card.api_config:
                 return None
-            
+
             config = json.loads(card.api_config) if isinstance(card.api_config, str) else card.api_config
-            
+
             url = config.get("url")
             method = config.get("method", "GET").upper()
             headers = config.get("headers", {})
             params = config.get("params", {})
             body = config.get("body", {})
-            
+
             if not url:
                 return None
-            
-            async with httpx.AsyncClient(timeout=30) as client:
+
+            # 卡券 API 地址由用户配置：解析并固定到公网 IP（防 SSRF / DNS 重绑定）
+            target = await resolve_public_target(url, "卡券API地址")
+            async with pinned_httpx_client(
+                target, timeout=30, follow_redirects=False
+            ) as client:
+                # 流式读取并限制响应体大小，不跟随重定向（重定向 / 超限抛 ValueError）
+                request_kwargs = {"headers": headers, "max_bytes": TEXT_RESPONSE_MAX_BYTES, "label": "卡券API地址"}
                 if method == "GET":
-                    response = await client.get(url, headers=headers, params=params)
+                    response = await read_httpx_limited(client, "GET", url, params=params, **request_kwargs)
                 else:
-                    response = await client.post(url, headers=headers, json=body)
-                
+                    response = await read_httpx_limited(client, "POST", url, json=body, **request_kwargs)
+
                 response.raise_for_status()
                 response_field = config.get("response_field") or config.get("responseField")
                 return extract_card_api_response_content(response.text, response_field)
-                    
+
         except Exception as e:
-            logger.error(f"调用卡券API失败: {e}")
+            # 只记录异常类型、状态码与去掉查询串的地址（卡券 API 地址由用户配置，可能带访问令牌）
+            logger.error(f"调用卡券API失败: {describe_http_exception(e)}")
             return None

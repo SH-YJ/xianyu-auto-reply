@@ -41,6 +41,11 @@ const costPriceText = (item: { docking_price?: string | number; price?: string |
   return value === undefined || value === null || value === '' ? '-' : `¥${value}`
 }
 
+// 提取异步操作错误提示，拿不到异常信息时回退默认文案
+const getErrorMessage = (error: unknown, fallback: string): string => (
+  error instanceof Error && error.message ? error.message : fallback
+)
+
 export function CardPickup() {
   const [purchaseForm] = Form.useForm()
   const addToast = useUIStore((s) => s.addToast)
@@ -91,6 +96,9 @@ export function CardPickup() {
         addToast({ type: 'error', message: res.message || '获取卡券商失败' })
         setSources([])
       }
+    } catch (e) {
+      addToast({ type: 'error', message: getErrorMessage(e, '获取卡券商失败，请稍后重试') })
+      setSources([])
     } finally {
       setSourcesLoading(false)
     }
@@ -120,6 +128,8 @@ export function CardPickup() {
       } else {
         addToast({ type: 'error', message: res.message || '查询商品失败' })
       }
+    } catch (e) {
+      addToast({ type: 'error', message: getErrorMessage(e, '查询商品失败，请稍后重试') })
     } finally {
       setGoodsLoading(false)
     }
@@ -162,7 +172,11 @@ export function CardPickup() {
           subStock[sub.sub_id] = sub.stock ?? '-'
         })
         setStockMap((prev) => ({ ...prev, [record.id]: subStock }))
+      } else {
+        addToast({ type: 'error', message: res.message || '获取规格库存失败' })
       }
+    } catch (e) {
+      addToast({ type: 'error', message: getErrorMessage(e, '获取规格库存失败，请稍后重试') })
     } finally {
       setStockLoadingIds((prev) => prev.filter((id) => id !== record.id))
     }
@@ -175,18 +189,39 @@ export function CardPickup() {
     setDetailData(null)
     setDetailStock([])
     try {
-      const [detailRes, stockRes] = await Promise.all([
+      // 详情与库存互不影响：单请求失败时保留另一项成功结果并提示失败项
+      const [detailResult, stockResult] = await Promise.allSettled([
         getCardGoodsDetail(sourceCode, record.id),
         getCardGoodsStock(sourceCode, record.id),
       ])
-      if (detailRes.success) {
-        setDetailData(detailRes.data || null)
+      if (detailResult.status === 'fulfilled') {
+        const detailRes = detailResult.value
+        if (detailRes.success) {
+          setDetailData(detailRes.data || null)
+        } else {
+          addToast({ type: 'error', message: detailRes.message || '获取商品详情失败' })
+        }
       } else {
-        addToast({ type: 'error', message: detailRes.message || '获取商品详情失败' })
+        addToast({
+          type: 'error',
+          message: getErrorMessage(detailResult.reason, '获取商品详情失败，请稍后重试'),
+        })
       }
-      if (stockRes.success) {
-        setDetailStock(stockRes.data?.subs || [])
+      if (stockResult.status === 'fulfilled') {
+        const stockRes = stockResult.value
+        if (stockRes.success) {
+          setDetailStock(stockRes.data?.subs || [])
+        } else {
+          addToast({ type: 'error', message: stockRes.message || '获取规格库存失败' })
+        }
+      } else {
+        addToast({
+          type: 'error',
+          message: getErrorMessage(stockResult.reason, '获取规格库存失败，请稍后重试'),
+        })
       }
+    } catch (e) {
+      addToast({ type: 'error', message: getErrorMessage(e, '获取商品详情失败，请稍后重试') })
     } finally {
       setDetailLoading(false)
     }
@@ -203,16 +238,20 @@ export function CardPickup() {
 
   // 复制提货api地址（含 api_key，可直接 GET 调用）
   const handleCopyPurchaseApi = async (goodsId: number, subId: number) => {
-    const res = await getCardPurchaseUrl(sourceCode, goodsId, subId, 1)
-    if (!res.success || !res.data?.url) {
-      addToast({ type: 'error', message: res.message || '获取提货地址失败' })
-      return
+    try {
+      const res = await getCardPurchaseUrl(sourceCode, goodsId, subId, 1)
+      if (!res.success || !res.data?.url) {
+        addToast({ type: 'error', message: res.message || '获取提货地址失败' })
+        return
+      }
+      navigator.clipboard.writeText(res.data.url).then(() => {
+        addToast({ type: 'success', message: '提货API地址已复制到剪贴板' })
+      }).catch(() => {
+        addToast({ type: 'error', message: '复制失败，请手动复制' })
+      })
+    } catch (e) {
+      addToast({ type: 'error', message: getErrorMessage(e, '获取提货地址失败，请稍后重试') })
     }
-    navigator.clipboard.writeText(res.data.url).then(() => {
-      addToast({ type: 'success', message: '提货API地址已复制到剪贴板' })
-    }).catch(() => {
-      addToast({ type: 'error', message: '复制失败，请手动复制' })
-    })
   }
 
   // 执行提货
@@ -229,6 +268,10 @@ export function CardPickup() {
       } else {
         setPurchaseError(res.message || '提货失败')
       }
+    } catch (e) {
+      const message = getErrorMessage(e, '提货失败，请稍后重试')
+      setPurchaseError(message)
+      addToast({ type: 'error', message })
     } finally {
       setPurchaseLoading(false)
     }

@@ -298,7 +298,7 @@ export function UserFormModal({ initial, onClose, onSaved }: Props) {
               validator: (value) => {
                 const text = String(value ?? '')
                 if (!text) return undefined
-                return text.trim().length < 6 ? '密码长度不能少于6位' : undefined
+                return text.trim().length < 8 ? '密码长度不能少于8位' : undefined
               },
             },
           ]}

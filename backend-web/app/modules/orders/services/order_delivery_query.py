@@ -19,8 +19,9 @@ from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from common.models.user import User, UserStatus
+from common.models.user import UserStatus
 from common.models.xy_order import XYOrder
+from common.services.users.secret_key_lookup import get_user_by_secret_key
 
 
 class OrderDeliveryQueryService:
@@ -59,12 +60,10 @@ class OrderDeliveryQueryService:
 
         try:
             # 2. 校验秘钥是否存在（定位到具体用户）
-            user_stmt = select(User).where(User.secret_key == secret_key)
-            user_result = await self.session.execute(user_stmt)
-            user = user_result.scalar_one_or_none()
+            user = await get_user_by_secret_key(self.session, secret_key)
             if not user:
                 return False, "秘钥无效或不存在", None
-            if user.status == UserStatus.DELETED:
+            if user.status != UserStatus.ACTIVE:
                 return False, "秘钥对应的用户不可用", None
 
             # 3. 校验订单是否存在，并校验归属

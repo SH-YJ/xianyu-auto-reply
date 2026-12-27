@@ -145,8 +145,15 @@ async def trigger_task(task_code: str):
             }
         
         scheduler = get_scheduler_service()
-        await scheduler.trigger_task(task_code)
-        
+        triggered = await scheduler.trigger_task(task_code)
+        if not triggered:
+            return {
+                "success": False,
+                "code": 409,
+                "message": "任务正在执行中，请稍后重试",
+                "data": None,
+            }
+
         return {
             "success": True,
             "code": 200,

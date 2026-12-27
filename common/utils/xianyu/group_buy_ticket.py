@@ -19,6 +19,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.models import XYCatalogItem
+from common.utils.net.safe_http import (
+    pinned_aiohttp_session,
+    read_aiohttp_limited,
+    resolve_public_target,
+)
 
 # 票夹卡片尺寸与配色（参照票券样式：浅灰底 + 白色圆角卡片 + 虚线撕口）
 _TICKET_SIZE = (900, 840)
@@ -661,17 +666,22 @@ async def fetch_image_bytes(image_url: str) -> Optional[bytes]:
     if not image_url:
         return None
     try:
-        async with aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=8)
+        # 商品图地址来自商品元数据（不可信外部输入）：解析并固定到公网 IP
+        target = await resolve_public_target(image_url, "图片地址")
+        async with pinned_aiohttp_session(
+            target, timeout=aiohttp.ClientTimeout(total=8)
         ) as http:
             async with http.get(
-                image_url, headers={"User-Agent": "Mozilla/5.0"}
+                image_url, headers={"User-Agent": "Mozilla/5.0"}, allow_redirects=False
             ) as response:
                 if response.status != 200:
                     logger.warning(f"团购券码票夹图：商品图下载失败 HTTP {response.status}")
                     return None
-                data = await response.read()
-                if not data or len(data) > 8 * 1024 * 1024:
+                try:
+                    data = await read_aiohttp_limited(response, 8 * 1024 * 1024)
+                except ValueError:
+                    return None
+                if not data:
                     return None
                 return data
     except Exception as e:

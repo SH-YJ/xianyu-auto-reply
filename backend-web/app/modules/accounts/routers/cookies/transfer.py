@@ -43,6 +43,7 @@ from common.schemas.account import (
 from common.schemas.common import ApiResponse
 from common.services.ai.ai_provider_service import read_ai_enabled
 from common.services.accounts.token_renewal_cache_service import delete_token_cache
+from common.utils.account.cookie_refresh import diff_cookie_strings, merge_and_save_account_cookies
 from common.utils.crypto.auth_scope import resolve_owner_scope
 from common.utils.xianyu.xianyu_utils import close_account_notice
 from app.modules.accounts.services.account import AccountService
@@ -130,10 +131,13 @@ async def import_accounts(
     if not file.filename or not file.filename.endswith(".xlsx"):
         return ApiResponse(success=False, message="请上传 .xlsx 格式的Excel文件")
 
+    max_import_size = 10 * 1024 * 1024
     try:
-        content = await file.read()
+        content = await file.read(max_import_size + 1)
     except Exception as exc:
         return ApiResponse(success=False, message=f"读取文件失败: {str(exc)}")
+    if len(content) > max_import_size:
+        return ApiResponse(success=False, message="Excel文件大小不能超过10MB")
 
     import_service = AccountImportService(session, current_user.id)
     result = await import_service.import_accounts(content, enable_all=enable_all)
@@ -274,7 +278,18 @@ async def renew_account_login(
 
                 # 不管续期是否成功，只要有Cookie字段更新就先写入数据库
                 if renew_result.updated_cookie_names and renew_result.new_cookies_str != cookies_str:
-                    account.cookie = renew_result.new_cookies_str
+                    # 只把续期实际变化（含被移除）的 Cookie 字段在行锁保护下合并写回，
+                    # 未涉及的字段保留数据库最新值；合并在本会话事务内完成，随下面的提交一并落库
+                    changed_cookies, deleted_cookie_keys = diff_cookie_strings(
+                        cookies_str, renew_result.new_cookies_str
+                    )
+                    await merge_and_save_account_cookies(
+                        session,
+                        account_id,
+                        changed_cookies,
+                        delete_keys=deleted_cookie_keys,
+                        commit=False,
+                    )
                     await session.commit()
 
                 if not renew_result.success:

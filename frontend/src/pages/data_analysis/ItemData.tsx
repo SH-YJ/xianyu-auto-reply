@@ -181,6 +181,8 @@ export function ItemData() {
 
   // 表格滚动容器：翻页/切筛选回顶部，普通刷新保持位置
   const tableScrollRef = useRef<HTMLDivElement>(null)
+  // 请求序号：快速切换账号/日期/分页时只让最新请求更新状态与 loading
+  const requestSeqRef = useRef(0)
 
   function defaultItemColumnsSnapshot(): ItemDataColumnConfig[] {
     return defaultItemDataColumns.map((col) => ({ ...col }))
@@ -224,6 +226,7 @@ export function ItemData() {
       }
     }
 
+    const seq = ++requestSeqRef.current
     setLoading(true)
     try {
       const params: ItemListRequest = {
@@ -236,6 +239,7 @@ export function ItemData() {
         page_size: targetPageSize,
       }
       const result = await getItemList(params)
+      if (seq !== requestSeqRef.current) return
       if (result.success && result.data) {
         // mtop 返回为 {code, data: {list}} 双层包裹，兼容直接挂 list 的形态
         const inner = result.data.data ?? result.data
@@ -257,11 +261,12 @@ export function ItemData() {
         setTotal(0)
       }
     } catch {
+      if (seq !== requestSeqRef.current) return
       addToast({ type: 'error', message: '获取数据失败，请稍后重试' })
       setRows([])
       setTotal(0)
     } finally {
-      setLoading(false)
+      if (seq === requestSeqRef.current) setLoading(false)
     }
   }, [selectedAccountId, dateType, customStartDate, customEndDate, addToast])
 
@@ -371,7 +376,7 @@ export function ItemData() {
           <Select
             className="w-56"
             value={String(selectedAccountId ?? '')}
-            onChange={(value) => setSelectedAccountId(Number(value))}
+            onChange={(value) => setSelectedAccountId(value === '' ? null : Number(value))}
             options={[
 ...[...accounts].sort((a, b) => (a.enabled === b.enabled ? 0 : a.enabled ? -1 : 1)).map((acc) => ({
                 value: String(acc.pk),

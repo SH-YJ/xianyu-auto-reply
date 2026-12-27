@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
 from fastapi import APIRouter, Query, WebSocket, WebSocketDisconnect
 from jose import JWTError
@@ -33,31 +34,67 @@ router = APIRouter(prefix="/chat-new")
 WS_CLOSE_UNAUTHORIZED = 4401  # 未认证（token 缺失/无效/用户失效）
 WS_CLOSE_FORBIDDEN = 4403  # 已认证但无权访问该账号
 WS_CLOSE_IM_OFFLINE = 4404  # IM 客户端未连接，前端应稍后重试订阅
+# 已建立连接的登录状态复核间隔（秒），避免每收到一条消息都查库
+WS_AUTH_RECHECK_INTERVAL_SECONDS = 30
 
 
-async def _authenticate_ws_user(token: str | None) -> User | None:
-    """
-    校验 WebSocket 连接携带的 token，返回对应的活跃用户。
-
-    校验失败（token 缺失/无效、用户不存在或非活跃）时返回 None。
-    """
+def _parse_ws_token(token: str | None) -> tuple[int, int] | None:
+    """解析 WebSocket 令牌，返回 (user_id, token_version)；无效返回 None。"""
     if not token:
         return None
     try:
         payload = TokenPayload(**decode_token(token))
         if payload.sub is None:
             return None
-        user_id = int(payload.sub)
+        # 刷新令牌不能当作访问令牌使用
+        if payload.type == "refresh":
+            return None
+        return int(payload.sub), int(payload.ver or 0)
     except (JWTError, ValueError, TypeError):
         return None
+
+
+async def _load_ws_user(user_id: int, token_ver: int) -> User | None:
+    """加载用户并执行状态/令牌版本/到期校验（握手与周期性复核共用）。"""
+    from common.services.rbac.service import load_user_admin_context
+    from common.utils.temporal.time_utils import get_beijing_now_naive
 
     async with async_session_maker() as session:
         result = await session.execute(select(User).where(User.id == user_id))
         user = result.scalar_one_or_none()
-
-    if not user or user.status != UserStatus.ACTIVE:
-        return None
+        if not user or user.status != UserStatus.ACTIVE:
+            return None
+        # 令牌版本校验：登出/改密后旧令牌立即失效
+        if int(token_ver) != int(getattr(user, "token_version", 0) or 0):
+            return None
+        # RBAC：回填超管身份（到期豁免依赖 is_admin）
+        await load_user_admin_context(session, user)
+        # 账号到期校验：到期后不再允许连接（超管豁免）
+        if user.expire_at is not None and not user.is_admin:
+            if user.expire_at < get_beijing_now_naive():
+                return None
     return user
+
+
+async def _is_user_still_valid(user_id: int, token_ver: int) -> bool:
+    """已建立连接期间复核用户是否仍然有效（状态、令牌版本、到期时间）。"""
+    return await _load_ws_user(user_id, token_ver) is not None
+
+
+async def _authenticate_ws_user(token: str | None) -> tuple[User, int] | None:
+    """
+    校验 WebSocket 连接携带的 token，返回对应的活跃用户及令牌版本号。
+
+    校验失败（token 缺失/无效、用户不存在或非活跃）时返回 None。
+    """
+    claims = _parse_ws_token(token)
+    if claims is None:
+        return None
+    user_id, token_ver = claims
+    user = await _load_ws_user(user_id, token_ver)
+    if user is None:
+        return None
+    return user, token_ver
 
 
 async def _user_can_access_account(user: User, account_id: str) -> bool:
@@ -122,11 +159,12 @@ async def chat_new_websocket(
     # 校验未通过时立即关闭，全程不注册到消息管理器、不下发任何数据，无信息泄露。
     await websocket.accept()
 
-    user = await _authenticate_ws_user(token)
-    if user is None:
+    auth = await _authenticate_ws_user(token)
+    if auth is None:
         logger.warning(f"【{account_id}】在线聊天 WebSocket 鉴权失败：token 无效或缺失，拒绝连接")
         await websocket.close(code=WS_CLOSE_UNAUTHORIZED)
         return
+    user, token_ver = auth
 
     if not await _user_can_access_account(user, account_id):
         logger.warning(
@@ -156,7 +194,7 @@ async def chat_new_websocket(
         }, ensure_ascii=False))
 
         # 持续接收前端消息（心跳等）
-        await _receive_loop(websocket, account_id, manager)
+        await _receive_loop(websocket, account_id, manager, user.id, token_ver)
 
     except WebSocketDisconnect:
         logger.info(f"【{account_id}】在线聊天 WebSocket 已断开")
@@ -171,6 +209,8 @@ async def _receive_loop(
     websocket: WebSocket,
     account_id: str,
     manager: ImSessionManager,
+    user_id: int,
+    token_ver: int,
 ):
     """
     接收前端 WebSocket 消息的循环
@@ -178,18 +218,55 @@ async def _receive_loop(
     目前支持：
     - ping: 心跳，回复 pong
     - 其他: 忽略
+    - 每 30 秒复核用户登录状态（状态/令牌版本/到期时间），
+      失效则用 WS_CLOSE_UNAUTHORIZED 关闭连接
 
     Args:
         websocket: WebSocket 连接
         account_id: 账号ID（用于日志）
         manager: IM 会话管理器
+        user_id: 握手时解析出的用户ID
+        token_ver: 握手时令牌携带的版本号
     """
+    last_auth_check = time.monotonic()
+    receive_task: asyncio.Task | None = None
     try:
         while True:
-            data = await websocket.receive_text()
+            if receive_task is None:
+                receive_task = asyncio.create_task(websocket.receive_text())
+            done, _ = await asyncio.wait(
+                {receive_task}, timeout=WS_AUTH_RECHECK_INTERVAL_SECONDS
+            )
+            if not done:
+                # 空闲超时：周期性复核登录状态
+                last_auth_check = time.monotonic()
+                if not await _is_user_still_valid(user_id, token_ver):
+                    logger.warning(
+                        f"【{account_id}】用户 {user_id} 登录状态已失效，关闭 WebSocket 连接"
+                    )
+                    await websocket.close(code=WS_CLOSE_UNAUTHORIZED)
+                    return
+                continue
+
+            data = receive_task.result()
+            receive_task = None
+
+            # 收到任意帧（含非法 JSON/非 dict）都按时间间隔复核，避免绕过
+            now = time.monotonic()
+            if now - last_auth_check >= WS_AUTH_RECHECK_INTERVAL_SECONDS:
+                last_auth_check = now
+                if not await _is_user_still_valid(user_id, token_ver):
+                    logger.warning(
+                        f"【{account_id}】用户 {user_id} 登录状态已失效，关闭 WebSocket 连接"
+                    )
+                    await websocket.close(code=WS_CLOSE_UNAUTHORIZED)
+                    return
+
             try:
                 msg = json.loads(data)
             except json.JSONDecodeError:
+                continue
+            if not isinstance(msg, dict):
                 continue
 
             msg_type = msg.get("type", "")
@@ -214,3 +291,12 @@ async def _receive_loop(
     except Exception as e:
         logger.error(f"【{account_id}】接收前端消息异常: {e}")
         raise
+    finally:
+        if receive_task is not None and not receive_task.done():
+            receive_task.cancel()
+            try:
+                await receive_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass

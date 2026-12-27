@@ -69,6 +69,9 @@ async def ensure_jwt_secret_key(settings) -> None:
 
     Args:
         settings: 当前服务的配置实例（需可写 jwt_secret_key 属性）。
+    Raises:
+        Exception: 数据库不可用等导致无法加载/生成密钥时抛出。此时不会退回配置默认值签发/验签
+            （空或弱密钥意味着任何人都能伪造令牌），调用方必须让异常传播以阻止启动。
     """
     try:
         async with async_session_maker() as session:
@@ -87,7 +90,9 @@ async def ensure_jwt_secret_key(settings) -> None:
                 "如有已登录用户，需重新登录一次（仅此一次）"
             )
     except Exception as e:
-        # 数据库不可用等异常不应阻断启动；此时退回使用配置默认值，仅告警
+        # fail-closed：不吞掉异常、不退回配置默认值；记录明确错误后让异常传播，阻止启动
         logger.opt(exception=e).error(
-            "初始化 JWT 密钥失败（数据库不可用？），本次启动将使用配置默认值；恢复数据库后重启即可统一托管"
+            "初始化 JWT 密钥失败：无法从数据库加载或生成托管的强随机密钥，服务拒绝启动；"
+            "请检查数据库连接与 xy_system_settings 表后重启"
         )
+        raise

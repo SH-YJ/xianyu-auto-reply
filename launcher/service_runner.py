@@ -235,6 +235,17 @@ def run_service(service_name: str) -> None:
         
         env = os.environ.copy()
         env['PYTHONPATH'] = f"{service_dir}{os.pathsep}{project_root}"
+        # 后端首次建库与敏感字段加密只读进程环境变量，必须从服务 .env 回读并注入，
+        # 取值与 ServiceManager 写入 .env 的值一致
+        from launcher.service_manager import (
+            _ADMIN_INITIAL_PASSWORD_ENV,
+            _SECRET_ENCRYPTION_ENV,
+            _read_env_value,
+        )
+        for env_key in (_SECRET_ENCRYPTION_ENV, _ADMIN_INITIAL_PASSWORD_ENV):
+            env_value = _read_env_value(service_dir / ".env", env_key)
+            if env_value:
+                env[env_key] = env_value
         
         # Windows 下隐藏子进程窗口
         startupinfo = None

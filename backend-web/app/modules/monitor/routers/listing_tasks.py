@@ -20,6 +20,7 @@ from app.core.http_client import get_http_client
 from app.modules.monitor.services.listing_monitor import ListingMonitorService, _task_to_dict
 from common.models.user import User
 from common.schemas.common import ApiResponse
+from common.services.ai.ai_url_validation import ensure_public_http_url
 from common.services.monitor.monitor_remote_risk_config import (
     get_remote_risk_config,
     save_remote_risk_config,
@@ -150,6 +151,21 @@ class MonitorRemoteRiskConfigRequest(BaseModel):
     secret_key: str = Field("", description="远程调用秘钥，留空表示不启用")
 
 
+async def _validate_proxy_url(proxy_url: Optional[str]) -> Optional[str]:
+    """保存前校验代理API地址为公网 http/https 地址（防 SSRF），返回错误信息，通过返回 None。
+
+    与 AI 配置保存接口一致使用异步校验：DNS 解析在线程池中执行，不阻塞事件循环。
+    定时任务运行时还会对同一地址再做一次校验并固定 IP 连接（xianyu_mtop.fetch_proxy_from_api）。
+    """
+    if not (proxy_url or "").strip():
+        return None
+    try:
+        await ensure_public_http_url(proxy_url, "代理API地址")
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 @router.get("", response_model=ApiResponse)
 async def list_listing_monitor_tasks(
     page: int = Query(1, ge=1, description="页码"),
@@ -213,6 +229,12 @@ async def save_monitor_remote_risk_config(
     secret_error = validate_remote_risk_secret(req.secret_key)
     if secret_error:
         return ApiResponse(success=False, message=secret_error)
+    if (req.url or "").strip():
+        # 保存前校验远程地址为公网 http/https 地址（防 SSRF）
+        try:
+            await ensure_public_http_url(req.url, "远程服务URL")
+        except ValueError as exc:
+            return ApiResponse(success=False, message=str(exc))
 
     try:
         saved = await save_remote_risk_config(session, current_user.id, req.url, req.secret_key)
@@ -234,6 +256,9 @@ async def create_listing_monitor_task(
 ) -> Dict[str, Any]:
     """创建上新监控任务"""
     owner_id, _ = resolve_owner_scope(current_user)
+    proxy_url_error = await _validate_proxy_url(req.proxy_url)
+    if proxy_url_error:
+        return ApiResponse(success=False, message=proxy_url_error)
     svc = ListingMonitorService(session)
     try:
         task = await svc.create(owner_id, current_user.id, req.model_dump())
@@ -251,9 +276,14 @@ async def update_listing_monitor_task(
 ) -> Dict[str, Any]:
     """更新上新监控任务"""
     owner_id, _ = resolve_owner_scope(current_user)
+    changes = req.model_dump(exclude_unset=True)
+    if "proxy_url" in changes:
+        proxy_url_error = await _validate_proxy_url(changes.get("proxy_url"))
+        if proxy_url_error:
+            return ApiResponse(success=False, message=proxy_url_error)
     svc = ListingMonitorService(session)
     try:
-        updated = await svc.update(owner_id, task_id, req.model_dump(exclude_unset=True))
+        updated = await svc.update(owner_id, task_id, changes)
     except ValueError as exc:
         return ApiResponse(success=False, message=str(exc))
     if not updated:

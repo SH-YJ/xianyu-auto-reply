@@ -93,6 +93,9 @@ export function QrLoginModal({ open = true, onClose, onCreated }: Props) {
   // 扫码登录触发人脸验证时的人脸二维码(base64)
   const [qrFaceQrUrl, setQrFaceQrUrl] = useState('')
   const qrCheckIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const qrSuccessCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // 生成二维码请求序号：快速刷新时丢弃旧响应，避免旧二维码覆盖新状态
+  const qrGenerateRequestSeqRef = useRef(0)
   // 当前会话 ID（缓存复用或新生成）
   const qrSessionIdRef = useRef<string | null>(null)
   // 会话是否已走到终态（成功/过期/失败/取消/已处理）
@@ -107,11 +110,25 @@ export function QrLoginModal({ open = true, onClose, onCreated }: Props) {
     }
   }
 
+  // 清理登录成功后的自动关闭定时器
+  const clearQrSuccessCloseTimer = () => {
+    if (qrSuccessCloseTimerRef.current) {
+      clearTimeout(qrSuccessCloseTimerRef.current)
+      qrSuccessCloseTimerRef.current = null
+    }
+  }
+
   const startQrCheck = (sessionId: string) => {
     clearQrCheck()
+    // 每轮轮询独立在途标记：上一轮状态查询尚未返回时跳过本轮
+    let checkInFlight = false
     qrCheckIntervalRef.current = setInterval(async () => {
+      if (checkInFlight) return
+      checkInFlight = true
       try {
         const result = await checkQRLoginStatus(sessionId)
+        // 组件已卸载或会话已切换：丢弃过期响应，不更新状态/不停止轮询
+        if (!mountedRef.current || qrSessionIdRef.current !== sessionId) return
 
         switch (result.status) {
           case 'scanned':
@@ -136,7 +153,10 @@ export function QrLoginModal({ open = true, onClose, onCreated }: Props) {
                   ? `账号 ${result.account_info.account_id} 登录成功`
                   : '账号登录成功',
             })
-            setTimeout(() => {
+            clearQrSuccessCloseTimer()
+            qrSuccessCloseTimerRef.current = setTimeout(() => {
+              qrSuccessCloseTimerRef.current = null
+              if (!mountedRef.current || qrSessionIdRef.current !== sessionId) return
               onClose()
               void onCreated()
             }, 1500)
@@ -185,27 +205,29 @@ export function QrLoginModal({ open = true, onClose, onCreated }: Props) {
         }
       } catch {
         // 忽略网络错误，继续轮询
+      } finally {
+        checkInFlight = false
       }
     }, 2000)
   }
 
   const generateQRCode = async (showErrorToast: boolean) => {
-    // 重新生成即作废旧缓存
+    const seq = ++qrGenerateRequestSeqRef.current
+    // 重新生成即作废旧缓存、旧轮询与成功关闭定时器
     clearQrCache()
+    clearQrSuccessCloseTimer()
+    clearQrCheck()
     qrSessionIdRef.current = null
     qrFinishedRef.current = false
     setQrStatus('loading')
     setQrErrorMessage('')
     setQrFaceQrUrl('')
-    clearQrCheck()
     try {
       const result = await generateQRLogin()
+      // 过期响应（已快速刷新/已卸载/已关闭）：不覆盖当前二维码与状态
+      if (seq !== qrGenerateRequestSeqRef.current || !mountedRef.current) return
       if (result.success && result.qr_code_url && result.session_id) {
         qrSessionIdRef.current = result.session_id
-        if (!mountedRef.current) {
-          // 生成期间弹窗已被关闭：不写缓存，重新打开时再生成
-          return
-        }
         setQrCodeUrl(result.qr_code_url)
         setQrStatus('ready')
         writeQrCache(result.session_id, result.qr_code_url)
@@ -219,6 +241,7 @@ export function QrLoginModal({ open = true, onClose, onCreated }: Props) {
         }
       }
     } catch {
+      if (seq !== qrGenerateRequestSeqRef.current || !mountedRef.current) return
       setQrStatus('error')
       setQrErrorMessage('生成二维码失败')
       if (showErrorToast) {
@@ -247,10 +270,12 @@ export function QrLoginModal({ open = true, onClose, onCreated }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
 
-  // open=false 时停止前端轮询（缓存保留，供再次打开复用）
+  // open=false 时停止前端轮询并作废在途生成请求（缓存保留，供再次打开复用）
   useEffect(() => {
     if (open) return
+    qrGenerateRequestSeqRef.current += 1
     clearQrCheck()
+    clearQrSuccessCloseTimer()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open])
 
@@ -271,14 +296,23 @@ export function QrLoginModal({ open = true, onClose, onCreated }: Props) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  // 卸载（关闭弹窗）时只停止前端轮询：缓存与会话保留，后端在离线约 10 秒后自动暂停
+  // 卸载（关闭弹窗）时停止前端轮询并清理成功关闭定时器：缓存与会话保留，后端在离线约 10 秒后自动暂停
   useEffect(() => {
     mountedRef.current = true
     return () => {
       mountedRef.current = false
       clearQrCheck()
+      clearQrSuccessCloseTimer()
     }
   }, [])
+
+  // 用户主动关闭弹窗：停止轮询并清理成功关闭定时器
+  const handleClose = () => {
+    qrGenerateRequestSeqRef.current += 1
+    clearQrCheck()
+    clearQrSuccessCloseTimer()
+    onClose()
+  }
 
   if (!open) return null
 
@@ -286,7 +320,7 @@ export function QrLoginModal({ open = true, onClose, onCreated }: Props) {
     <Modal
       open
       title="扫码登录"
-      onCancel={onClose}
+      onCancel={handleClose}
       className="max-w-sm"
       bodyClassName="flex flex-col items-center py-6"
       footer={null}

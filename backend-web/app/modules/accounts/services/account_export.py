@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import io
-import json
 from typing import Optional
 
 from loguru import logger
@@ -24,51 +23,12 @@ from common.models.default_reply import DefaultReply
 from common.models.xy_catalog_item import XYCatalogItem
 from common.models.confirm_receipt_message import ConfirmReceiptMessage
 from common.models.auto_rate_config import AutoRateConfig
+from common.utils.excel_utils import excel_value_to_str as _to_str
+from common.utils.excel_utils import write_excel_sheet as _write_sheet
 
 from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from openpyxl import Workbook
-
-
-
-def _to_str(value) -> str:
-    """将任意值转为字符串，避免Excel自动转数字。None转为空字符串。"""
-    if value is None:
-        return ""
-    if isinstance(value, bool):
-        return "是" if value else "否"
-    if isinstance(value, float):
-        # 避免 .0 后缀：如果是整数值就去掉小数部分
-        if value == int(value):
-            return str(int(value))
-        return str(value)
-    if isinstance(value, (dict, list)):
-        return json.dumps(value, ensure_ascii=False)
-    return str(value)
-
-
-def _write_sheet(wb: Workbook, sheet_name: str, headers: list[str], rows: list[list]) -> None:
-    """向工作簿写入一个Sheet，所有单元格设为文本格式。"""
-    from openpyxl import Workbook
-    from openpyxl.utils import get_column_letter
-    ws = wb.create_sheet(title=sheet_name)
-    # 写表头
-    for col_idx, header in enumerate(headers, 1):
-        ws.cell(row=1, column=col_idx, value=header)
-    # 写数据行
-    for row_idx, row_data in enumerate(rows, 2):
-        for col_idx, value in enumerate(row_data, 1):
-            cell = ws.cell(row=row_idx, column=col_idx, value=_to_str(value))
-            # 设置为文本格式，防止Excel自动转换
-            cell.number_format = '@'
-    # 自动调整列宽（简单估算）
-    for col_idx in range(1, len(headers) + 1):
-        col_letter = get_column_letter(col_idx)
-        max_len = len(str(headers[col_idx - 1]))
-        for row_idx in range(2, min(len(rows) + 2, 50)):  # 只取前50行估算
-            cell_val = ws.cell(row=row_idx, column=col_idx).value or ""
-            max_len = max(max_len, min(len(str(cell_val)), 60))
-        ws.column_dimensions[col_letter].width = max_len + 2
 
 
 class AccountExportService:

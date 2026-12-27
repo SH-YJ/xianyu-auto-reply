@@ -20,6 +20,12 @@ import httpx
 from loguru import logger
 
 from common.services.ai.ai_provider_service import build_openai_url, extract_response_error
+from common.utils.net.safe_http import (
+    TEXT_RESPONSE_MAX_BYTES,
+    pinned_httpx_client,
+    read_httpx_limited,
+    resolve_public_target,
+)
 
 # 默认请求超时（秒）：文案生成通常在 10~60 秒之间
 DEFAULT_TEXT_TIMEOUT = 90.0
@@ -106,25 +112,41 @@ async def post_json(
     headers: dict[str, str],
     payload: dict[str, Any],
     timeout: float,
+    *,
+    max_bytes: int = TEXT_RESPONSE_MAX_BYTES,
 ) -> dict[str, Any]:
     """发一次 POST 请求并把失败统一转成 AiCallError
 
-    这里不复用 ai_provider_service.ensure_success_response：它会把完整请求地址写进日志，
-    部分中转网关把密钥放在 URL 上，容易泄漏。
+    这里不复用 ai_provider_service.ensure_success_response：它会把（脱敏后的）请求地址写进日志，
+    这里对调用地址不做任何记录。
 
     Args:
-        client: httpx 异步客户端。
+        client: 已绑定固定 IP 传输层的 httpx 异步客户端（由 pinned_httpx_client 创建）。
         url: 完整请求地址。
         headers: 请求头。
         payload: JSON 请求体。
         timeout: 超时秒数。
+        max_bytes: 响应体读取上限；返回 b64_json 图片的接口应使用更大的上限。
     Returns:
         响应体 JSON。
     Raises:
-        AiCallError: 网络异常、非 2xx 响应或响应体不是 JSON。
+        AiCallError: 网络异常、非 2xx 响应、响应体不是 JSON，或返回重定向 / 响应体超限。
     """
     try:
-        response = await client.post(url, headers=headers, json=payload, timeout=timeout)
+        # 流式读取并限制响应体大小，不跟随重定向；返回重定向 / 超限抛 ValueError
+        response = await read_httpx_limited(
+            client,
+            "POST",
+            url,
+            headers=headers,
+            json=payload,
+            timeout=timeout,
+            max_bytes=max_bytes,
+            label="AI接口",
+        )
+    except ValueError as exc:
+        # 返回重定向（出于安全考虑不跟随）或响应体超过大小限制：重试也不会成功
+        raise AiCallError(str(exc)) from exc
     except httpx.TimeoutException as exc:
         raise AiCallError("AI接口请求超时，请稍后重试", retryable=True) from exc
     except httpx.HTTPError as exc:
@@ -181,18 +203,20 @@ async def request_json_with_retries(
     timeout: float,
     *,
     label: str = "AI接口",
+    max_bytes: int = TEXT_RESPONSE_MAX_BYTES,
 ) -> dict[str, Any]:
     """带退避重试的 POST：只重试网络异常/限流/服务端错误
 
     401/403/400、以及响应体不是 JSON 这类问题重试也不会变，直接抛出。
 
     Args:
-        client: httpx 异步客户端。
+        client: 已绑定固定 IP 传输层的 httpx 异步客户端（由 pinned_httpx_client 创建）。
         url: 完整请求地址。
         headers: 请求头。
         payload: JSON 请求体。
         timeout: 超时秒数。
         label: 日志里显示的接口名称（如"文案接口"/"图片接口"）。
+        max_bytes: 响应体读取上限；返回 b64_json 图片的接口应使用更大的上限。
     Returns:
         响应体 JSON。
     Raises:
@@ -201,7 +225,7 @@ async def request_json_with_retries(
     last_error: Optional[AiCallError] = None
     for attempt in range(MAX_RETRY_TIMES + 1):
         try:
-            return await post_json(client, url, headers, payload, timeout)
+            return await post_json(client, url, headers, payload, timeout, max_bytes=max_bytes)
         except AiCallError as exc:
             last_error = exc
             if not exc.retryable or attempt >= MAX_RETRY_TIMES:
@@ -240,7 +264,7 @@ async def chat_completion(
         temperature: 采样温度。
         max_tokens: 最大生成 token 数。
         timeout: 单次请求超时（秒）。
-        client: 复用的 httpx 客户端；为 None 时内部自建并在结束后关闭。
+        client: 兼容保留参数；为安全起见函数内部始终创建固定 IP 的 httpx 客户端。
 
     Returns:
         模型输出的文本。
@@ -248,6 +272,8 @@ async def chat_completion(
     Raises:
         AiCallError: 所有兼容形态都失败，或遇到不可重试错误。
     """
+    # 在入口解析并固定到公网 IP，避免校验后真实请求再次解析域名（DNS 重绑定）
+    target = await resolve_public_target(base_url, "AI接口地址")
     url = build_openai_url(base_url, "/chat/completions")
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     array_messages = _messages_to_array_content(messages)
@@ -262,9 +288,9 @@ async def chat_completion(
 
     logger.info(f"【AI铺货】调用文案接口 model={model} api_key长度={len(api_key or '')}")
 
-    owns_client = client is None
-    http_client = client or httpx.AsyncClient(timeout=timeout)
-    try:
+    async with pinned_httpx_client(
+        target, timeout=timeout, follow_redirects=False
+    ) as http_client:
         last_error: Optional[AiCallError] = None
         for label, payload_messages, disable_thinking, allow_retry in attempts:
             payload = _build_payload(
@@ -289,9 +315,6 @@ async def chat_completion(
                 raise
             return _extract_content(data)
         raise last_error or AiCallError("AI接口调用失败")
-    finally:
-        if owns_client:
-            await http_client.aclose()
 
 
 __all__ = [

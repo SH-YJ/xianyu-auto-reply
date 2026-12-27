@@ -29,6 +29,7 @@ from loguru import logger
 from sqlalchemy import select
 
 from common.models.xy_account import XYAccount
+from common.utils.account.cookie_refresh import diff_cookie_strings, merge_and_save_account_cookies
 from common.utils.temporal.time_utils import safe_isoformat
 
 ACCOUNT_TYPE_FISH_SHOP = "fish_shop"
@@ -143,12 +144,29 @@ async def _save_capability(
             if not account:
                 logger.warning(f"账号[{account_id}]属性检测结果落库失败: 账号不存在")
                 return None
+            # 注意：三个属性列必须在 merge_and_save_account_cookies 之后赋值。
+            # merge 内部的 with_for_update().execution_options(populate_existing=True)
+            # 会用数据库行值覆盖本会话同对象的未提交修改并清空脏标记，
+            # 先赋值再 merge 会把检测结果静默丢弃（SQLAlchemy 2.1.8 加载器行为）。
+            latest = (latest_cookie or "").strip()
+            if latest and latest != (account.cookie or ""):
+                # 只合并本次变化的 Cookie 字段（行锁保护），随本函数末尾的提交一并落库，
+                # 避免用检测期间读到的整份 Cookie 覆盖其它路径并发写入的新字段
+                changed_cookies, deleted_cookie_keys = diff_cookie_strings(
+                    account.cookie or "", latest
+                )
+                await merge_and_save_account_cookies(
+                    session,
+                    account_id,
+                    changed_cookies,
+                    delete_keys=deleted_cookie_keys,
+                    commit=False,
+                )
+            # merge 之后赋值：populate_existing 已执行完毕，这三个属性随末尾的
+            # session.commit() 正常落库（expire_on_commit=False，提交后仍可读取）
             account.account_type = ACCOUNT_TYPE_FISH_SHOP if is_fish_shop else ACCOUNT_TYPE_PERSONAL
             account.account_type_detected_at = detected_at
             account.account_capability = capability_json
-            latest = (latest_cookie or "").strip()
-            if latest and latest != (account.cookie or ""):
-                account.cookie = latest
             await session.commit()
     except Exception as exc:
         logger.warning(f"账号[{account_id}]属性检测结果落库失败: {exc}")

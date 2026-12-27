@@ -258,7 +258,7 @@ export function GoofishCompass() {
           <div className="flex items-center gap-3 flex-wrap">
             <Select
               value={selectedCrawlerJobId?.toString() || ''}
-              onChange={(value) => setSelectedCrawlerJobId(Number(value))}
+              onChange={(value) => setSelectedCrawlerJobId(value === '' ? undefined : Number(value))}
               options={[
 ...crawlerJobOptions,
               ]}
@@ -386,6 +386,7 @@ export function GoofishCompass() {
             <Select
               value={sortKey}
               onChange={(value) => setSortKey(value as SortKey)}
+              allowClear={false}
               options={[
                 { value: 'want_desc', label: '想要数（高→低）' },
                 { value: 'view_desc', label: '浏览量（高→低）' },

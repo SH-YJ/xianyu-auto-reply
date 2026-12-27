@@ -193,8 +193,11 @@ async def import_keywords(
     if not file.filename or not file.filename.endswith((".xlsx", ".xls")):
         raise HTTPException(status_code=400, detail="请上传Excel文件(.xlsx或.xls)")
     
-    # 读取Excel文件
-    contents = await file.read()
+    # 读取Excel文件（限制最大 10MB，避免超大文件耗尽内存）
+    max_import_size = 10 * 1024 * 1024
+    contents = await file.read(max_import_size + 1)
+    if len(contents) > max_import_size:
+        raise HTTPException(status_code=400, detail="Excel文件大小不能超过10MB")
     try:
         workbook = load_workbook(io.BytesIO(contents), read_only=True, data_only=True)
     except Exception as exc:
@@ -299,11 +302,10 @@ async def add_image_keyword(
     upload_dir = get_upload_path("keywords")
 
     try:
-        # 保留原行为：只校验类型，不限制文件大小
+        # 使用统一的大小校验（默认 5MB）
         filepath, filename, _ = await save_uploaded_image(
             image,
             upload_dir,
-            validate_size=False,
         )
     except ImageUploadError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)

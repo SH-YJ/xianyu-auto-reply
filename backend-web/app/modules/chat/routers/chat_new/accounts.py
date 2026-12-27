@@ -70,6 +70,8 @@ _SYSTEM_NICK_KEYWORDS = (
 
 router = APIRouter(prefix="/chat-new")
 
+from ._shared import _get_owned_chat_account
+
 @router.get("/accounts")
 async def list_accounts(
     page: int = 1,
@@ -222,11 +224,14 @@ async def connect_account(
 async def disconnect_account(
     account_id: str,
     current_user: User = Depends(require_permission("online-chat-new", op="auto")),
+    db: AsyncSession = Depends(get_db_session),
 ):
     """
     断开指定账号的IM WebSocket
     """
     try:
+        if not await _get_owned_chat_account(account_id, current_user, db):
+            return ApiResponse(success=False, message="账号不存在或无权操作")
         manager = get_im_session_manager()
         await manager.disconnect(account_id)
         return ApiResponse(success=True, message="已断开连接")

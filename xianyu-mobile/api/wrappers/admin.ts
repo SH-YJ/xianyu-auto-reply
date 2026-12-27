@@ -103,8 +103,19 @@ export async function getAdminUsers(): Promise<AdminUser[]> {
     data?: unknown;
     error?: unknown;
   };
+  // 后端返回 { users: [...], success: true, total, limit, offset }（非数组）
+  // 也兼容 unwrapData 后的数组 / { data: [...] } 等形态
+  const pickUsers = (v: unknown): AdminUser[] | null => {
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      const obj = v as { users?: unknown; data?: unknown };
+      if (Array.isArray(obj.users)) return obj.users as AdminUser[];
+      if (Array.isArray(obj.data)) return obj.data as AdminUser[];
+    }
+    if (Array.isArray(v)) return v as AdminUser[];
+    return null;
+  };
   const body = unwrapData<unknown>(data);
-  return Array.isArray(body) ? (body as AdminUser[]) : [];
+  return pickUsers(body) ?? pickUsers(data) ?? [];
 }
 
 /** 创建用户（管理员） */

@@ -1,6 +1,8 @@
 """默认回复管理路由"""
 from __future__ import annotations
 
+import re
+
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -164,13 +166,13 @@ async def upload_default_reply_image(
     if not account:
         raise HTTPException(status_code=404, detail="账号不存在")
 
+    # 统一大小校验 + 文件名前缀清洗，避免路径/非法字符注入
+    safe_prefix = re.sub(r"[^A-Za-z0-9_-]", "_", str(account_id or ""))[:96]
     try:
-        # 保留原行为：只校验类型，不限制文件大小
         _, filename, _ = await save_uploaded_image(
             image,
             UPLOAD_DIR,
-            filename_prefix=account_id,
-            validate_size=False,
+            filename_prefix=safe_prefix,
         )
     except ImageUploadError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message)

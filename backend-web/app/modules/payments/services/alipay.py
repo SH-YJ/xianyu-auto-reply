@@ -24,9 +24,30 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.models.system_setting import SystemSetting
+from common.utils.net.safe_http import resolve_public_target_sync
 from common.utils.temporal.time_utils import get_beijing_now_naive
 
 logger = logging.getLogger(__name__)
+
+# 官方默认网关：开箱即用不做公网校验；其余自定义网关必须指向公网地址
+DEFAULT_ALIPAY_GATEWAY = "https://openapi.alipay.com/gateway.do"
+
+
+def _validate_custom_gateway(gateway: str) -> None:
+    """自定义支付网关必须解析到公网地址，防止支付参数（含签名）被引向内网。
+
+    Args:
+        gateway: 网关地址（管理员可配）。
+    Raises:
+        ValueError: 自定义网关非法或指向内网/保留地址。
+    """
+    normalized = str(gateway or "").strip()
+    if not normalized or normalized == DEFAULT_ALIPAY_GATEWAY:
+        return
+    try:
+        resolve_public_target_sync(normalized, "支付宝网关地址")
+    except ValueError as exc:
+        raise ValueError(f"支付宝网关地址不可用：{exc}（自定义网关必须指向公网地址）") from exc
 
 
 class AlipayService:
@@ -77,6 +98,11 @@ class AlipayService:
         """
         params: Dict[str, Any] = {}
         gateway = self.config.get('gateway_url', 'https://openapi.alipay.com/gateway.do')
+        try:
+            _validate_custom_gateway(gateway)
+        except ValueError as exc:
+            logger.error("支付宝网关地址校验失败: %s", exc)
+            return {'success': False, 'error': str(exc)}
         headers = {'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8'}
         response: httpx.Response | None = None
         try:

@@ -203,6 +203,12 @@ export function DataOverview() {
   const datesRef = useRef({ sellerDate, itemDate, tradeDate, repurchaseDate, browseDate })
   datesRef.current = { sellerDate, itemDate, tradeDate, repurchaseDate, browseDate }
 
+  // 各区块请求序号：快速切换账号/日期时只让最新一次请求更新状态与 loading
+  const sellerRequestSeqRef = useRef(0)
+  const itemRequestSeqRef = useRef(0)
+  const tradeRequestSeqRef = useRef(0)
+  const repurchaseRequestSeqRef = useRef(0)
+
   /** 加载账号列表 */
   useEffect(() => {
     const loadAccounts = async () => {
@@ -227,6 +233,7 @@ export function DataOverview() {
   /** 获取卖家数据总览（指标卡 + 趋势图） */
   const fetchSellerSummaryData = useCallback(async (date: SectionDate) => {
     if (!selectedAccountId || !isDateReady(date)) return
+    const seq = ++sellerRequestSeqRef.current
     setSellerLoading(true)
     try {
       const params: SellerSummaryRequest = {
@@ -235,6 +242,7 @@ export function DataOverview() {
         date_range: buildDateRange(date),
       }
       const result = await getSellerSummary(params)
+      if (seq !== sellerRequestSeqRef.current) return
       if (result.success && result.data) {
         const summaryData = result.data.data?.graphBannerBenchData
         if (summaryData) {
@@ -250,11 +258,12 @@ export function DataOverview() {
         setGraphData([])
       }
     } catch {
+      if (seq !== sellerRequestSeqRef.current) return
       addToast({ type: 'error', message: '获取数据失败，请稍后重试' })
       setBannerData([])
       setGraphData([])
     } finally {
-      setSellerLoading(false)
+      if (seq === sellerRequestSeqRef.current) setSellerLoading(false)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedAccountId])
@@ -262,6 +271,7 @@ export function DataOverview() {
   /** 获取商品数据总览指标 */
   const fetchItemSummaryData = useCallback(async (date: SectionDate) => {
     if (!selectedAccountId || !isDateReady(date)) return
+    const seq = ++itemRequestSeqRef.current
     setItemLoading(true)
     try {
       const params: ItemSummaryRequest = {
@@ -270,6 +280,7 @@ export function DataOverview() {
         date_range: buildDateRange(date),
       }
       const result = await getItemSummary(params)
+      if (seq !== itemRequestSeqRef.current) return
       if (result.success && result.data) {
         // mtop 返回为 {code, data: {graphBannerBenchData}} 双层包裹，兼容直接挂的形态
         const inner = result.data.data ?? result.data
@@ -279,9 +290,10 @@ export function DataOverview() {
         setItemSummaryBanners([])
       }
     } catch {
+      if (seq !== itemRequestSeqRef.current) return
       setItemSummaryBanners([])
     } finally {
-      setItemLoading(false)
+      if (seq === itemRequestSeqRef.current) setItemLoading(false)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedAccountId])
@@ -289,6 +301,7 @@ export function DataOverview() {
   /** 获取交易数据 */
   const fetchTradeDetailData = useCallback(async (date: SectionDate) => {
     if (!selectedAccountId || !isDateReady(date)) return
+    const seq = ++tradeRequestSeqRef.current
     setTradeLoading(true)
     try {
       const params: TradeDetailRequest = {
@@ -297,6 +310,7 @@ export function DataOverview() {
         date_range: buildDateRange(date),
       }
       const result = await getTradeDetail(params)
+      if (seq !== tradeRequestSeqRef.current) return
       if (result.success && result.data) {
         // mtop 返回为 {code, data: {itemFlowTransferData}} 双层包裹，兼容旧键名形态
         const inner = result.data.data ?? result.data
@@ -307,9 +321,10 @@ export function DataOverview() {
         setTradeMetrics({})
       }
     } catch {
+      if (seq !== tradeRequestSeqRef.current) return
       setTradeMetrics({})
     } finally {
-      setTradeLoading(false)
+      if (seq === tradeRequestSeqRef.current) setTradeLoading(false)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedAccountId])
@@ -317,6 +332,7 @@ export function DataOverview() {
   /** 获取复购情况 */
   const fetchRepurchaseData = useCallback(async (date: SectionDate) => {
     if (!selectedAccountId || !isDateReady(date)) return
+    const seq = ++repurchaseRequestSeqRef.current
     setRepurchaseLoading(true)
     try {
       const params: RepurchaseSummaryRequest = {
@@ -325,6 +341,7 @@ export function DataOverview() {
         date_range: buildDateRange(date),
       }
       const result = await getRepurchaseSummary(params)
+      if (seq !== repurchaseRequestSeqRef.current) return
       if (result.success && result.data) {
         const inner = result.data.data ?? result.data
         const bench: ItemSummaryBench | undefined = inner.graphBannerBenchData ?? result.data.graphBannerBenchData
@@ -333,9 +350,10 @@ export function DataOverview() {
         setRepurchaseBanners([])
       }
     } catch {
+      if (seq !== repurchaseRequestSeqRef.current) return
       setRepurchaseBanners([])
     } finally {
-      setRepurchaseLoading(false)
+      if (seq === repurchaseRequestSeqRef.current) setRepurchaseLoading(false)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedAccountId])
@@ -397,7 +415,7 @@ export function DataOverview() {
         <Select
           className="w-56"
           value={String(selectedAccountId ?? '')}
-          onChange={(value) => setSelectedAccountId(Number(value))}
+          onChange={(value) => setSelectedAccountId(value === '' ? null : Number(value))}
           options={[
 ...[...accounts].sort((a, b) => (a.enabled === b.enabled ? 0 : a.enabled ? -1 : 1)).map((acc) => ({
               value: String(acc.pk),

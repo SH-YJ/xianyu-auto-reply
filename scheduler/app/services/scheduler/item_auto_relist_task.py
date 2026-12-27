@@ -31,6 +31,7 @@ from common.services.items.item_service import update_item_shelf_status
 from common.services.publish.xianyu_detail_client import XianyuItemDetailClient
 from common.services.integrations.xianyu_mtop import VALIDATE_MARKERS, get_system_proxy
 from common.utils.account.account_status import is_account_active
+from common.utils.account.cookie_refresh import save_account_cookies_delta
 from common.utils.temporal.time_utils import get_beijing_now_naive
 
 # 视为「已拍出」的订单状态；退款/取消/未付款不会触发自动上架
@@ -304,7 +305,10 @@ class ItemAutoRelistTask:
             )
             detail_result = await detail_client.get_detail(rule.item_id)
             if detail_client.cookies_str:
-                account.cookie = detail_client.cookies_str
+                # 令牌可能已刷新：只把变化的 Cookie 字段合并写回数据库，内存账号对象同步且不标记为脏
+                await save_account_cookies_delta(
+                    account, detail_client.cookies_str, owner_id=rule.owner_id
+                )
 
             if detail_result.get("account_invalid"):
                 reason = detail_result.get("account_invalid_reason") or ""
@@ -383,7 +387,8 @@ class ItemAutoRelistTask:
             # mtop 令牌刷新可能返回新 Cookie，保持会话内账号对象一致
             refreshed_cookies = result.get("cookies_str")
             if refreshed_cookies:
-                account.cookie = refreshed_cookies
+                # mtop 令牌可能已刷新：只把变化的 Cookie 字段合并写回数据库，内存账号对象同步且不标记为脏
+                await save_account_cookies_delta(account, refreshed_cookies, owner_id=rule.owner_id)
 
             if result.get("success"):
                 rule.status = "active"

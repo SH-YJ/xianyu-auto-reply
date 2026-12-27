@@ -7,6 +7,7 @@ from typing import Any
 
 import aiohttp
 
+from common.utils.account.proxy import get_account_proxy_route
 from common.utils.xianyu.xianyu_utils import generate_sign, trans_cookies
 
 
@@ -17,7 +18,17 @@ API_VERSIONS = {
 }
 
 
-async def official_blacklist_request(cookies_str: str, session_id: str, action: str) -> dict[str, Any]:
+async def official_blacklist_request(
+    cookies_str: str, session_id: str, action: str, *, account_id: str = ""
+) -> dict[str, Any]:
+    """调用闲鱼官方会话黑名单接口
+
+    Args:
+        cookies_str: 账号 Cookie 字符串
+        session_id: 会话ID
+        action: 操作类型（query / add / remove）
+        account_id: 账号ID。请求携带账号 Cookie，账号配置了代理时据此走代理，与长连接保持同一出口 IP
+    """
     api, version = API_VERSIONS[action]
     data_val = json.dumps({"sessionId": str(session_id)}, separators=(",", ":"))
     timestamp = str(int(time.time() * 1000))
@@ -45,9 +56,11 @@ async def official_blacklist_request(cookies_str: str, session_id: str, action: 
         "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/146.0.0.0 Safari/537.36",
     }
     url = f"https://h5api.m.goofish.com/h5/{api}/{version}/"
-    async with aiohttp.ClientSession() as session:
+    proxy_route = await get_account_proxy_route(account_id)
+    async with aiohttp.ClientSession(connector=proxy_route.connector) as session:
         async with session.post(
             url, params=params, data={"data": data_val}, headers=headers,
+            proxy=proxy_route.request_proxy,
             timeout=aiohttp.ClientTimeout(total=20),
         ) as response:
             result = await response.json()

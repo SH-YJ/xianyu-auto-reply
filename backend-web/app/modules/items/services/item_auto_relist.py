@@ -17,6 +17,7 @@ from common.services.items.item_reshelf_service import reshelf_item_from_xianyu
 from common.services.items.item_service import update_item_shelf_status
 from common.services.integrations.xianyu_mtop import get_system_proxy
 from common.utils.account.account_status import is_account_active
+from common.utils.account.cookie_refresh import save_account_cookies_delta
 from common.utils.temporal.time_utils import get_beijing_now_naive
 
 STATUS_TEXT = ITEM_AUTO_RELIST_STATUS_TEXT
@@ -256,7 +257,10 @@ class ItemAutoRelistService:
 
             refreshed_cookies = result.get("cookies_str")
             if refreshed_cookies:
-                account.cookie = refreshed_cookies
+                # mtop 令牌可能已刷新：只把变化的字段合并写回数据库，内存账号对象同步且不标记为脏
+                await save_account_cookies_delta(
+                    account, refreshed_cookies, owner_id=effective_owner_id
+                )
 
             message = str(result.get("message") or "")
             punish_url = str(result.get("punish_url") or "")

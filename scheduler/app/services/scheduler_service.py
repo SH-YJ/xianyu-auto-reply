@@ -555,99 +555,76 @@ class SchedulerService:
             }
         }
     
-    async def trigger_task(self, task_code: str) -> None:
+    async def trigger_task(self, task_code: str) -> bool:
         """
         手动触发任务执行
-        
+
+        手动触发与周期任务共用 Redis 分布式租约，避免同一任务被并发双跑：
+        拿不到租约（任务正在执行中）或调度锁不可用时返回 False。
+
         Args:
             task_code: 任务代码
+        Returns:
+            True 表示已获得租约并执行；False 表示未知任务、任务正在执行中或调度锁不可用
         """
-        if task_code == TASK_CODE_REDELIVERY:
-            logger.info("[定时任务调度] 手动触发补发货任务")
-            await self._redelivery_task.execute()
-        elif task_code == TASK_CODE_RATE:
-            logger.info("[定时任务调度] 手动触发补评价任务")
-            await self._rate_task.execute()
-        elif task_code == TASK_CODE_POLISH:
-            logger.info("[定时任务调度] 手动触发擦亮任务")
-            await self._polish_task.execute()
-        elif task_code == TASK_CODE_DAY_SWITCH:
-            logger.info("[定时任务调度] 手动触发平台日切换任务")
-            await self._day_switch_task.execute()
-        elif task_code == TASK_CODE_CLEANUP_BROWSER_DATA:
-            logger.info("[定时任务调度] 手动触发清理被禁用账号浏览器数据任务")
-            await self._cleanup_browser_data_task.execute()
-        elif task_code == TASK_CODE_CLEANUP_UNCONFIGURED_BROWSER_DATA:
-            logger.info("[定时任务调度] 手动触发清理未配置账号密码的浏览器数据任务")
-            await self._cleanup_unconfigured_browser_data_task.execute()
-        elif task_code == TASK_CODE_FETCH_ORDERS:
-            logger.info("[定时任务调度] 手动触发获取闲鱼订单任务")
-            await self._fetch_orders_task.execute()
-        elif task_code == TASK_CODE_FETCH_PENDING_ORDERS:
-            logger.info("[定时任务调度] 手动触发获取待发货订单任务")
-            await self._fetch_pending_orders_task.execute()
-        elif task_code == TASK_CODE_FETCH_REFUND_ORDERS:
-            logger.info("[定时任务调度] 手动触发获取退款订单任务")
-            await self._fetch_refund_orders_task.execute()
-        elif task_code == TASK_CODE_FETCH_ITEMS:
-            logger.info("[定时任务调度] 手动触发获取闲鱼商品任务")
-            await self._fetch_items_task.execute()
-        elif task_code == TASK_CODE_LOGIN_RENEW:
-            logger.info("[定时任务调度] 手动触发登录续期任务")
-            await self._login_renew_task.execute()
-        elif task_code == TASK_CODE_TOKEN_RENEWAL:
-            logger.info("[定时任务调度] 手动触发Token续期任务")
-            await self._token_renewal_task.execute()
-        elif task_code == TASK_CODE_COOKIES_REFRESH:
-            logger.info("[定时任务调度] 手动触发COOKIES续期任务")
-            await self._cookies_refresh_task.execute()
-        elif task_code == TASK_CODE_API_COOKIE_RENEW:
-            logger.info("[定时任务调度] 手动触发接口续期Cookies任务")
-            await self._api_cookie_renew_task.execute()
-        elif task_code == TASK_CODE_CLOSE_NOTICE:
-            logger.info("[定时任务调度] 手动触发关闭账号消息通知任务")
-            await self._close_notice_task.execute()
-        elif task_code == TASK_CODE_RED_FLOWER:
-            logger.info("[定时任务调度] 手动触发求小红花任务")
-            await self._red_flower_task.execute()
-        elif task_code == TASK_CODE_DB_BACKUP:
-            logger.info("[定时任务调度] 手动触发数据库备份任务")
-            await self._db_backup_task.execute()
-        elif task_code == TASK_CODE_DELIVERY_TIMEOUT:
-            logger.info("[定时任务调度] 手动触发发货超时检测任务")
-            await self._delivery_timeout_task.execute()
-        elif task_code == TASK_CODE_LISTING_MONITOR:
-            logger.info("[定时任务调度] 手动触发商品监控任务")
-            await self._listing_monitor_task.execute(force=True, trigger_type="manual")
-        elif task_code == TASK_CODE_SELLER_FILL:
-            logger.info("[定时任务调度] 手动触发采集商品卖家ID补全任务")
-            await self._seller_fill_task.execute()
-        elif task_code == TASK_CODE_DM_SEND:
-            logger.info("[定时任务调度] 手动触发采集商品发送私信任务")
-            await self._dm_send_task.execute()
-        elif task_code == TASK_CODE_AUTO_ORDER:
-            logger.info("[定时任务调度] 手动触发采集商品自动下单任务")
-            await self._auto_order_task.execute()
-        elif task_code == TASK_CODE_IMAGE_CLEANUP:
-            logger.info("[定时任务调度] 手动触发图片清理任务")
-            await self._image_cleanup_task.execute()
-        elif task_code == TASK_CODE_AUTO_RELIST:
-            logger.info("[定时任务调度] [自动续售] 手动触发商品自动续售任务")
-            try:
-                await self._auto_relist_task.execute()
-            finally:
-                logger.info("[定时任务调度] [自动续售] 手动触发商品自动续售任务结束")
-        elif task_code == TASK_CODE_ITEM_AUTO_RELIST:
-            logger.info("[定时任务调度] 手动触发商品自动上架任务")
-            await self._item_auto_relist_task.execute()
-        elif task_code == TASK_CODE_SCHEDULED_PUBLISH:
-            logger.info("[定时任务调度] 手动触发商品定时发布任务")
-            await self._scheduled_publish_task.execute()
-        elif task_code == TASK_CODE_REMIND_CONFIRM:
-            logger.info("[定时任务调度] 手动触发提醒收货任务")
-            await self._remind_confirm_task.execute()
-        else:
+        handlers: dict[str, tuple[str, Callable[[], Awaitable[Any]]]] = {
+            TASK_CODE_REDELIVERY: ("补发货", self._redelivery_task.execute),
+            TASK_CODE_RATE: ("补评价", self._rate_task.execute),
+            TASK_CODE_POLISH: ("擦亮", self._polish_task.execute),
+            TASK_CODE_DAY_SWITCH: ("平台日切换", self._day_switch_task.execute),
+            TASK_CODE_CLEANUP_BROWSER_DATA: ("清理被禁用账号浏览器数据", self._cleanup_browser_data_task.execute),
+            TASK_CODE_CLEANUP_UNCONFIGURED_BROWSER_DATA: (
+                "清理未配置账号密码的浏览器数据", self._cleanup_unconfigured_browser_data_task.execute
+            ),
+            TASK_CODE_FETCH_ORDERS: ("获取闲鱼订单", self._fetch_orders_task.execute),
+            TASK_CODE_FETCH_PENDING_ORDERS: ("获取待发货订单", self._fetch_pending_orders_task.execute),
+            TASK_CODE_FETCH_REFUND_ORDERS: ("获取退款订单", self._fetch_refund_orders_task.execute),
+            TASK_CODE_FETCH_ITEMS: ("获取闲鱼商品", self._fetch_items_task.execute),
+            TASK_CODE_LOGIN_RENEW: ("登录续期", self._login_renew_task.execute),
+            TASK_CODE_TOKEN_RENEWAL: ("Token续期", self._token_renewal_task.execute),
+            TASK_CODE_COOKIES_REFRESH: ("COOKIES续期", self._cookies_refresh_task.execute),
+            TASK_CODE_API_COOKIE_RENEW: ("接口续期Cookies", self._api_cookie_renew_task.execute),
+            TASK_CODE_CLOSE_NOTICE: ("关闭账号消息通知", self._close_notice_task.execute),
+            TASK_CODE_RED_FLOWER: ("求小红花", self._red_flower_task.execute),
+            TASK_CODE_DB_BACKUP: ("数据库备份", self._db_backup_task.execute),
+            TASK_CODE_DELIVERY_TIMEOUT: ("发货超时检测", self._delivery_timeout_task.execute),
+            # 商品监控手动触发需忽略间隔并标记为 manual
+            TASK_CODE_LISTING_MONITOR: (
+                "商品监控",
+                functools.partial(
+                    self._listing_monitor_task.execute, force=True, trigger_type="manual"
+                ),
+            ),
+            TASK_CODE_SELLER_FILL: ("采集商品卖家ID补全", self._seller_fill_task.execute),
+            TASK_CODE_DM_SEND: ("采集商品发送私信", self._dm_send_task.execute),
+            TASK_CODE_AUTO_ORDER: ("采集商品自动下单", self._auto_order_task.execute),
+            TASK_CODE_IMAGE_CLEANUP: ("图片清理", self._image_cleanup_task.execute),
+            TASK_CODE_AUTO_RELIST: ("商品自动续售", self._auto_relist_task.execute),
+            TASK_CODE_ITEM_AUTO_RELIST: ("商品自动上架", self._item_auto_relist_task.execute),
+            TASK_CODE_SCHEDULED_PUBLISH: ("商品定时发布", self._scheduled_publish_task.execute),
+            TASK_CODE_REMIND_CONFIRM: ("提醒收货", self._remind_confirm_task.execute),
+        }
+
+        handler = handlers.get(task_code)
+        if handler is None:
             logger.warning(f"[定时任务调度] 未知的任务代码: {task_code}")
+            return False
+
+        label, execute_fn = handler
+        if task_code == TASK_CODE_AUTO_RELIST:
+            # 自动续售保留原有的开始/结束成对日志
+            logger.info("[定时任务调度] [自动续售] 手动触发商品自动续售任务")
+
+            async def _run_auto_relist() -> None:
+                try:
+                    await execute_fn()
+                finally:
+                    logger.info("[定时任务调度] [自动续售] 手动触发商品自动续售任务结束")
+
+            return await self._execute_with_leader_lease(task_code, label, _run_auto_relist)
+
+        logger.info(f"[定时任务调度] 手动触发{label}任务")
+        return await self._execute_with_leader_lease(task_code, label, execute_fn)
     
 
 
@@ -729,11 +706,14 @@ class SchedulerService:
             ):
                 return
 
-    async def _execute_with_leader_lease(self, task_code: str, label: str, execute_fn) -> None:
+    async def _execute_with_leader_lease(self, task_code: str, label: str, execute_fn) -> bool:
         """抢到 Redis 租约才执行本轮任务；抢不到（另一实例持锁）则跳过本轮。
 
         Redis 不可用时跳过本轮（fail-closed，与自动续售的既有策略一致），下一轮重试；
         execute 的业务异常按原有方式记录，循环继续。
+
+        Returns:
+            True 表示成功获得租约并已执行；False 表示未获得租约（他处正在执行）或调度锁不可用
         """
         try:
             async with distributed_lock(
@@ -743,7 +723,7 @@ class SchedulerService:
             ) as lock:
                 if not lock.is_locked:
                     logger.debug(f"[定时任务调度] {label}本轮由其他实例持锁执行，跳过")
-                    return
+                    return False
                 stop_event = asyncio.Event()
                 heartbeat = asyncio.create_task(
                     self._renew_lease_heartbeat(lock, stop_event, label)
@@ -764,10 +744,12 @@ class SchedulerService:
                             f"[定时任务调度] {label}本轮租约续期中断（Redis 异常），"
                             "期间可能与其他实例重叠执行"
                         )
+                return True
         except asyncio.CancelledError:
             raise
         except Exception as e:
             logger.warning(f"[定时任务调度] {label} Redis 调度锁不可用，本轮跳过并等待下轮重试: {e}")
+            return False
 
     async def _renew_lease_heartbeat(self, lock, stop_event: asyncio.Event, label: str) -> None:
         """租约心跳：周期性续期，避免长任务期间锁自然过期被其他实例抢占"""

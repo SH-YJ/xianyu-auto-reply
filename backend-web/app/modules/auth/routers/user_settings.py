@@ -48,6 +48,19 @@ TOKEN_REMOTE_SETTING_KEYS = {
     TOKEN_REMOTE_SECRET_KEY_SETTING_KEY,
 }
 
+# 通用用户设置接口只允许修改的 key 白名单。
+# balance / payment_* / alipay_id / external-api token 等资金或敏感配置
+# 只能通过各自专用接口写入，禁止从此通用入口修改。
+USER_WRITABLE_SETTING_KEYS = {
+    "disclaimer_agreed",
+    "contact_wechat",
+    "contact_qq",
+    "redelivery_trigger_keyword",
+    "distribution.card_secret_key",
+    "location_chat.remote_url",
+    "location_chat.remote_secret_key",
+}
+
 
 class UserSettingUpdate(BaseModel):
     """用户设置更新请求"""
@@ -197,6 +210,12 @@ async def update_user_setting(
             code=40001,
             message="Token远程配置需要通过个人设置中的专用保存功能修改",
         )
+    if key not in USER_WRITABLE_SETTING_KEYS:
+        return ApiResponse(
+            success=False,
+            code=40301,
+            message="该设置为系统保留项，不允许通过此接口修改",
+        )
     stmt = select(UserSetting).where(
         UserSetting.user_id == current_user.id,
         UserSetting.key == key,
@@ -240,6 +259,12 @@ async def delete_user_setting(
             success=False,
             code=40001,
             message="请在个人设置中同时清空远程URL和秘钥后保存",
+        )
+    if key not in USER_WRITABLE_SETTING_KEYS:
+        return ApiResponse(
+            success=False,
+            code=40301,
+            message="该设置为系统保留项，不允许通过此接口删除",
         )
     stmt = delete(UserSetting).where(
         UserSetting.user_id == current_user.id,
@@ -316,7 +341,10 @@ async def upload_payment_qrcode(
     if payment_type not in ('alipay', 'wechat'):
         return {'success': False, 'message': '收款方式无效，必须是 alipay 或 wechat'}
 
-    image_data = await file.read()
+    max_size = 5 * 1024 * 1024
+    image_data = await file.read(max_size + 1)
+    if len(image_data) > max_size:
+        return {'success': False, 'message': '图片大小不能超过5MB'}
     if not image_data:
         return {'success': False, 'message': '上传文件为空'}
 

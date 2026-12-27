@@ -28,10 +28,12 @@ from common.models.card import Card
 from common.models.card_item_relation import CardItemRelation
 from common.models.dock_record import DockRecord
 from common.models.system_setting import SystemSetting
-from common.models.user import User
+from common.models.user import User, UserStatus
 from common.models.user_setting import UserSetting
 from common.services.cards.card_delivery_content import build_delivery_content
 from common.services.orders.settlement_service import SettlementService
+from common.services.users.secret_key_lookup import get_user_by_secret_key
+from common.utils.temporal.time_utils import get_beijing_now_naive
 
 # 频率限制：每个对接记录在该秒数内最多提货 1 次
 PICKUP_RATE_LIMIT_SECONDS = 5
@@ -125,7 +127,7 @@ class PickupService:
             return PickupResult(False, "提货失败：对接记录不存在")
         if dock_record.user_id != user.id:
             return PickupResult(False, "提货失败：无权操作该对接记录")
-        if not dock_record.status:
+        if not dock_record.status or dock_record.owner_disabled:
             reason = dock_record.disable_reason or "对接记录已停用"
             return PickupResult(False, f"提货失败：{reason}")
 
@@ -298,10 +300,13 @@ class PickupService:
             return True
 
     async def _get_user_by_secret_key(self, secret_key: str) -> Optional[User]:
-        """按提货秘钥查询用户"""
-        stmt = select(User).where(User.secret_key == secret_key)
-        result = await self.session.execute(stmt)
-        return result.scalar_one_or_none()
+        """按提货秘钥查询用户（仅返回状态正常且未过期的用户）"""
+        user = await get_user_by_secret_key(self.session, secret_key)
+        if not user or user.status != UserStatus.ACTIVE:
+            return None
+        if user.expire_at is not None and user.expire_at < get_beijing_now_naive():
+            return None
+        return user
 
     async def _get_level2_cost(self, dock_record: DockRecord, card_price: Decimal) -> Decimal:
         """获取二级拿货价（上级对接记录的 sub_dock_price），回退到卡券成本"""

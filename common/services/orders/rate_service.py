@@ -18,6 +18,8 @@ from typing import Optional, Dict, Any
 import aiohttp
 from loguru import logger
 
+from common.utils.account.proxy import get_account_proxy_route
+from common.utils.net.safe_http import pinned_aiohttp_session, resolve_public_target
 from common.utils.xianyu.xianyu_utils import generate_sign
 
 
@@ -64,8 +66,9 @@ class RateService:
         """
         try:
             from common.utils.account.cookie_refresh import (
-                is_token_expired_error, handle_token_expired_response,
-                update_account_cookies_in_db,
+                is_token_expired_error,
+                apply_cookie_updates_to_account,
+                extract_cookies_from_response,
                 is_session_expired_error, trigger_password_login_async,
                 mark_account_session_expired
             )
@@ -110,8 +113,13 @@ class RateService:
             url = "https://h5api.m.goofish.com/h5/mtop.taobao.idle.rate.create/4.0/"
             
             timeout = aiohttp.ClientTimeout(total=20)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.post(url, params=params, headers=headers, data={"data": data_val}) as response:
+            # 账号配置了代理时走代理，与长连接保持同一出口 IP
+            proxy_route = await get_account_proxy_route(self.account_id)
+            async with aiohttp.ClientSession(connector=proxy_route.connector, timeout=timeout) as session:
+                async with session.post(
+                    url, params=params, headers=headers, data={"data": data_val},
+                    proxy=proxy_route.request_proxy,
+                ) as response:
                     result = await response.json()
                     
                     ret = result.get('ret', [])
@@ -131,12 +139,12 @@ class RateService:
                             f"账号 {self.account_id or '未知账号'} 评价订单 {trade_id} 令牌过期，"
                             f"接口返回: ret={ret}，准备刷新Cookie后重试"
                         )
-                        has_new, new_cookies_str = handle_token_expired_response(
-                            response, self.cookie_string
-                        )
-                        if has_new:
-                            if self.account_id:
-                                await update_account_cookies_in_db(self.account_id, new_cookies_str)
+                        # 响应 Set-Cookie 中的新字段在行锁保护下合并写回数据库，并以合并结果重试
+                        response_cookies = extract_cookies_from_response(response)
+                        if response_cookies:
+                            new_cookies_str, _cookie_saved = await apply_cookie_updates_to_account(
+                                self.account_id, self.cookie_string, response_cookies
+                            )
                             # 更新本地Cookie并重试
                             self.cookie_string = new_cookies_str
                             self.cookies_dict = self._parse_cookies(new_cookies_str)
@@ -187,13 +195,16 @@ async def fetch_merchant_rate_list(cookie_string: str, account_id: str = None, p
         }
     """
     from common.utils.account.cookie_refresh import (
-        is_token_expired_error, handle_token_expired_response,
-        update_account_cookies_in_db,
+        is_token_expired_error,
+        apply_cookie_updates_to_account,
+        extract_cookies_from_response,
         is_session_expired_error, trigger_password_login_async,
         mark_account_session_expired
     )
     
     current_cookie = cookie_string
+    # 账号配置了代理时走代理，与长连接保持同一出口 IP
+    proxy_route = await get_account_proxy_route(account_id)
     
     for attempt in range(max_retries):
         try:
@@ -249,8 +260,11 @@ async def fetch_merchant_rate_list(cookie_string: str, account_id: str = None, p
             url = "https://h5api.m.goofish.com/h5/mtop.taobao.idle.merchant.rate.list/1.0/"
             
             timeout_cfg = aiohttp.ClientTimeout(total=20)
-            async with aiohttp.ClientSession(timeout=timeout_cfg) as session:
-                async with session.post(url, params=params, headers=headers, data={"data": data_val}) as response:
+            async with aiohttp.ClientSession(connector=proxy_route.connector, timeout=timeout_cfg) as session:
+                async with session.post(
+                    url, params=params, headers=headers, data={"data": data_val},
+                    proxy=proxy_route.request_proxy,
+                ) as response:
                     result = await response.json()
                     
                     ret = result.get('ret', [])
@@ -277,13 +291,12 @@ async def fetch_merchant_rate_list(cookie_string: str, account_id: str = None, p
                         logger.warning(
                             f"账号 {account_id or '未知'} 获取待评价列表令牌过期 (尝试 {attempt+1}/{max_retries})"
                         )
-                        has_new, new_cookies_str = handle_token_expired_response(
-                            response, current_cookie
-                        )
-                        if has_new:
-                            current_cookie = new_cookies_str
-                            if account_id:
-                                await update_account_cookies_in_db(account_id, new_cookies_str)
+                        # 响应 Set-Cookie 中的新字段在行锁保护下合并写回数据库，并以合并结果重试
+                        response_cookies = extract_cookies_from_response(response)
+                        if response_cookies:
+                            current_cookie, _cookie_saved = await apply_cookie_updates_to_account(
+                                account_id, current_cookie, response_cookies
+                            )
                             continue  # 重试
                         else:
                             if attempt < max_retries - 1:
@@ -387,14 +400,29 @@ async def get_rate_feedback_content(account_id: str) -> Optional[str]:
                 if not config.api_url:
                     logger.warning(f"账号 {account_id} 未配置API地址")
                     return None
-                
+
+                try:
+                    target = await resolve_public_target(config.api_url, "评价API地址")
+                except ValueError as exc:
+                    logger.warning(f"账号 {account_id} 评价API地址校验未通过: {exc}")
+                    return None
+
                 logger.info(f"账号 {account_id} 从API获取评价内容: {config.api_url}")
                 timeout = aiohttp.ClientTimeout(total=30)
-                async with aiohttp.ClientSession(timeout=timeout) as http_session:
-                    async with http_session.get(config.api_url) as response:
+                async with pinned_aiohttp_session(target, timeout=timeout) as http_session:
+                    async with http_session.get(config.api_url, allow_redirects=False) as response:
+                        if 300 <= response.status < 400:
+                            logger.warning(
+                                f"账号 {account_id} API请求被重定向，拒绝跟随: status={response.status}"
+                            )
+                            return None
                         if response.status == 200:
-                            content = await response.text()
-                            content = content.strip()
+                            max_bytes = 1024 * 1024
+                            raw = await response.content.read(max_bytes + 1)
+                            if len(raw) > max_bytes:
+                                logger.warning(f"账号 {account_id} API响应超过1MB限制")
+                                return None
+                            content = raw.decode("utf-8", errors="ignore").strip()
                             if content:
                                 logger.info(f"账号 {account_id} API返回评价内容: {content[:50]}...")
                                 return content

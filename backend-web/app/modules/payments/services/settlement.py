@@ -57,6 +57,9 @@ class SettlementService:
         except Exception:
             return {'success': False, 'message': '提现金额格式不正确'}
 
+        if not withdraw_amount.is_finite():
+            return {'success': False, 'message': '提现金额格式不正确'}
+
         if withdraw_amount <= Decimal('0'):
             return {'success': False, 'message': '提现金额必须大于0'}
 
@@ -340,8 +343,12 @@ async def review_withdraw_record(record_id: int, action: str, token: str, reject
         return {'success': False, 'message': '无效的审核动作'}
     
     async with async_session_maker() as session:
-        # 查询记录
-        stmt = select(SettlementRecord).where(SettlementRecord.id == record_id)
+        # 查询记录并加行锁，防止并发审核同一记录
+        stmt = (
+            select(SettlementRecord)
+            .where(SettlementRecord.id == record_id)
+            .with_for_update()
+        )
         result = await session.execute(stmt)
         record = result.scalar_one_or_none()
         

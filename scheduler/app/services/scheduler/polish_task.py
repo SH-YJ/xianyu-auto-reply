@@ -25,7 +25,8 @@ from common.models.xy_account import XYAccount
 from common.models.xy_catalog_item import XYCatalogItem
 from common.models.scheduled_polish_log import ScheduledPolishLog
 from common.utils.xianyu.xianyu_utils import trans_cookies, generate_sign
-from common.utils.account.cookie_refresh import update_account_cookies_in_db
+from common.utils.account.cookie_refresh import save_account_cookies_delta
+from common.utils.account.proxy import AiohttpProxyRoute, get_account_proxy_route
 from common.utils.temporal.time_utils import get_beijing_now_naive
 
 
@@ -167,17 +168,28 @@ class PolishTaskService:
 
             # 使用可变的cookie_str，令牌过期刷新后后续商品能用新cookie
             current_cookie_str = account.cookie
+            # 账号配置了代理时走代理，与长连接保持同一出口 IP
+            proxy_route = await get_account_proxy_route(
+                account.account_id, owner_id=account.owner_id
+            )
             
             for item in items:
                 try:
                     # 执行擦亮
-                    result = await self._polish_item(current_cookie_str, item.item_id)
+                    result = await self._polish_item(
+                        current_cookie_str, item.item_id, proxy_route=proxy_route
+                    )
                     
                     # 如果返回了更新后的cookie，写入数据库并用于后续商品
                     if result.get("cookie_str") and result["cookie_str"] != current_cookie_str:
-                        current_cookie_str = result["cookie_str"]
-                        await update_account_cookies_in_db(account.account_id, current_cookie_str)
-                        logger.info(f"【{self.task_name}】账号 {account.account_id} Cookie已通过Set-Cookie更新并写入数据库")
+                        # 只把本次 Set-Cookie 变化的字段在行锁保护下合并写回数据库，不用整串覆盖
+                        cookie_saved = await save_account_cookies_delta(account, result["cookie_str"])
+                        # 后续商品以数据库合并结果为准，保证内存与数据库一致
+                        current_cookie_str = account.cookie or result["cookie_str"]
+                        logger.info(
+                            f"【{self.task_name}】账号 {account.account_id} Cookie已通过Set-Cookie更新，"
+                            f"{'已写入数据库' if cookie_saved else '但写入数据库失败'}"
+                        )
                     
                     error_msg = result.get("message", "")
 
@@ -317,7 +329,13 @@ class PolishTaskService:
         result = await session.execute(stmt)
         return list(result.scalars().all())
 
-    async def _polish_item(self, cookie_str: str, item_id: str, retry_count: int = 0) -> dict:
+    async def _polish_item(
+        self,
+        cookie_str: str,
+        item_id: str,
+        retry_count: int = 0,
+        proxy_route: AiohttpProxyRoute = AiohttpProxyRoute(),
+    ) -> dict:
         """
         擦亮商品
         
@@ -396,13 +414,14 @@ class PolishTaskService:
                 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
             }
             
-            # 发送请求
-            async with aiohttp.ClientSession() as session:
+            # 发送请求（socks 代理由会话 connector 承担，HTTP 代理走请求级 proxy 参数）
+            async with aiohttp.ClientSession(connector=proxy_route.connector) as session:
                 async with session.post(
                     'https://h5api.m.goofish.com/h5/mtop.taobao.idle.item.polish/1.0/',
                     params=params,
                     data={'data': data_val},
                     headers=headers,
+                    proxy=proxy_route.request_proxy,
                     timeout=aiohttp.ClientTimeout(total=30)
                 ) as response:
                     result = await response.json()
@@ -444,7 +463,9 @@ class PolishTaskService:
                                     f"已更新Cookie，准备重试({retry_count + 1}/{max_retry - 1})"
                                 )
                                 await asyncio.sleep(0.5)
-                                return await self._polish_item(new_cookie_str, item_id, retry_count + 1)
+                                return await self._polish_item(
+                                    new_cookie_str, item_id, retry_count + 1, proxy_route=proxy_route
+                                )
                         
                         return {"success": False, "message": error_msg, "cookie_str": new_cookie_str}
                         

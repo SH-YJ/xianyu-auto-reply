@@ -19,10 +19,13 @@
 """
 from __future__ import annotations
 
+import json
 from typing import Any, Dict, Optional, Tuple
 
 import aiohttp
 from loguru import logger
+
+from common.utils.net.safe_http import pinned_aiohttp_session, resolve_public_target
 
 # 接口类型：固定填写接口编码（淘宝滑块过风控）
 REMOTE_RISK_API_TYPE = "x5sec_ali"
@@ -33,6 +36,8 @@ REMOTE_RISK_API_TYPE = "x5sec_ali"
 REMOTE_RISK_TIMEOUT_SECONDS = 120
 # 连接超时（秒）：URL 填错/远程主机不可达时快速失败，不占用整段总超时
 REMOTE_RISK_CONNECT_TIMEOUT_SECONDS = 8
+# 响应体最大读取字节数：防止恶意/异常远程服务返回超大响应耗尽内存
+REMOTE_RISK_MAX_RESPONSE_BYTES = 1024 * 1024
 
 
 async def solve_remote_risk(
@@ -62,6 +67,13 @@ async def solve_remote_risk(
     if not target:
         return None, "缺少滑块验证链接，无法调用远程过风控"
 
+    # 远程 URL 可由用户配置：解析并固定到公网 IP（防 SSRF / DNS 重绑定）
+    try:
+        public_target = await resolve_public_target(url, "远程过风控服务URL")
+    except ValueError as exc:
+        logger.warning(f"【{account_id}】远程过风控 URL 校验失败: {exc}")
+        return None, str(exc)
+
     headers = {"X-API-Key": key, "Content-Type": "application/json"}
     payload: Dict[str, Any] = {"type": REMOTE_RISK_API_TYPE, "data": {"url": target}}
 
@@ -70,16 +82,22 @@ async def solve_remote_risk(
             total=REMOTE_RISK_TIMEOUT_SECONDS,
             connect=REMOTE_RISK_CONNECT_TIMEOUT_SECONDS,
         )
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(url, json=payload, headers=headers) as resp:
-                raw_text = await resp.text()
+        async with pinned_aiohttp_session(public_target, timeout=timeout) as session:
+            async with session.post(
+                url, json=payload, headers=headers, allow_redirects=False
+            ) as resp:
+                raw_bytes = await resp.content.read(REMOTE_RISK_MAX_RESPONSE_BYTES + 1)
+                if len(raw_bytes) > REMOTE_RISK_MAX_RESPONSE_BYTES:
+                    logger.warning(f"【{account_id}】远程过风控响应超过大小限制")
+                    return None, "远程过风控响应内容过大"
+                raw_text = raw_bytes.decode("utf-8", errors="replace")
                 if resp.status != 200:
                     logger.warning(
                         f"【{account_id}】远程过风控返回异常 HTTP {resp.status}: {raw_text[:300]}"
                     )
                     return None, f"远程过风控服务返回异常（HTTP {resp.status}）"
                 try:
-                    body = await resp.json(content_type=None)
+                    body = json.loads(raw_text)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(f"【{account_id}】远程过风控响应解析失败: {exc}，原始内容: {raw_text[:300]}")
                     return None, "远程过风控响应解析失败"
@@ -115,4 +133,5 @@ __all__ = [
     "REMOTE_RISK_API_TYPE",
     "REMOTE_RISK_TIMEOUT_SECONDS",
     "REMOTE_RISK_CONNECT_TIMEOUT_SECONDS",
+    "REMOTE_RISK_MAX_RESPONSE_BYTES",
 ]

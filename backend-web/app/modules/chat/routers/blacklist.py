@@ -214,7 +214,13 @@ async def import_personal_blacklist(
     if not file.filename or not file.filename.endswith((".xlsx", ".xls")):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="请上传Excel文件(.xlsx或.xls)")
 
-    contents = await file.read()
+    max_import_size = 10 * 1024 * 1024
+    contents = await file.read(max_import_size + 1)
+    if len(contents) > max_import_size:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Excel文件大小不能超过10MB",
+        )
     try:
         workbook = load_workbook(io.BytesIO(contents), read_only=True, data_only=True)
     except Exception as exc:

@@ -30,6 +30,13 @@ from common.services.orders.delivery_utils import (
     replace_order_context_variables,
 )
 from common.utils.api.response_field import extract_card_api_response_content
+from common.utils.net.safe_http import (
+    TEXT_RESPONSE_MAX_BYTES,
+    ensure_not_redirected,
+    pinned_aiohttp_session,
+    read_aiohttp_text_limited,
+    resolve_public_target,
+)
 
 # API 取卡最大重试次数
 _API_MAX_RETRIES = 4
@@ -122,16 +129,27 @@ async def get_api_card_content(
         if method == 'POST' and params:
             params = _build_api_params(params, context or {})
 
+        # 卡券 API 地址由用户配置：解析并固定到公网 IP（防 SSRF / DNS 重绑定）
+        try:
+            target = await resolve_public_target(url, "卡券API地址")
+        except ValueError as exc:
+            logger.error(f"卡券API地址校验失败: {exc}")
+            return None
+
         timeout_obj = aiohttp.ClientTimeout(total=timeout)
-        async with aiohttp.ClientSession() as http_session:
+        async with pinned_aiohttp_session(target, timeout=timeout_obj) as http_session:
             if method == 'GET':
-                async with http_session.get(url, headers=headers, params=params, timeout=timeout_obj) as response:
+                async with http_session.get(
+                    url, headers=headers, params=params, timeout=timeout_obj, allow_redirects=False
+                ) as response:
                     status_code = response.status
-                    response_text = await response.text()
+                    response_text = await _read_card_api_response(response, url)
             elif method == 'POST':
-                async with http_session.post(url, headers=headers, json=params, timeout=timeout_obj) as response:
+                async with http_session.post(
+                    url, headers=headers, json=params, timeout=timeout_obj, allow_redirects=False
+                ) as response:
                     status_code = response.status
-                    response_text = await response.text()
+                    response_text = await _read_card_api_response(response, url)
             else:
                 logger.error(f"不支持的HTTP方法: {method}")
                 return None
@@ -162,6 +180,18 @@ async def get_api_card_content(
     except Exception as e:
         logger.error(f"API调用异常: {e}")
         return None
+
+
+async def _read_card_api_response(response: aiohttp.ClientResponse, url: str) -> str:
+    """读取卡券 API 响应文本（响应体来自用户配置的外部接口，限制读取上限）。
+
+    收到 301/302/303/307/308 时抛出带中文提示的 UnsafeRedirectError：出于安全考虑
+    不跟随重定向（跳转目标未经过公网地址校验），由上层按调用失败处理、不重试。
+    """
+    ensure_not_redirected(response.status, response.headers, "卡券API地址", request_url=url)
+    return await read_aiohttp_text_limited(
+        response, TEXT_RESPONSE_MAX_BYTES, encoding=response.get_encoding()
+    )
 
 
 def _build_api_params(params: dict, context: Dict[str, str]) -> dict:

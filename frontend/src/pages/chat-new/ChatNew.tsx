@@ -7,7 +7,7 @@
 import { useEffect, useState, useRef, useCallback } from 'react'
 import { Tag } from '@/components/common/display/Tag'
 import type { ReactNode } from 'react'
-import { Loader2, MessageCircle, RefreshCw, User, X, Send, AlertCircle, Ban, ImagePlus, ImageOff, MapPin, Package, Check, CheckCheck, PanelRightClose, PanelRightOpen, ArrowUpCircle } from 'lucide-react'
+import { Loader2, MessageCircle, RefreshCw, User, X, Send, AlertCircle, Ban, ImagePlus, ImageOff, MapPin, Package, Check, CheckCheck, PanelRightClose, PanelRightOpen, ArrowUpCircle, FileDown } from 'lucide-react'
 import { useUIStore } from '@/store/uiStore'
 import {
   getChatAccounts,
@@ -58,6 +58,7 @@ import { AdjustPriceModal } from './AdjustPriceModal'
 import { AlipayVerifyModal } from './AlipayVerifyModal'
 import { BuyerInfoPanel } from './BuyerInfoPanel'
 import { CouponCodeSendModal } from './CouponCodeSendModal'
+import { ExportChatModal } from './ExportChatModal'
 import { QuickPhrasesPanel } from './QuickPhrasesPanel'
 import { getOrderStatusMeta } from './orderStatus'
 import { OrderDetailModal } from './OrderDetailModal'
@@ -330,6 +331,8 @@ export function ChatNew() {
   const [loadingOrderDetail, setLoadingOrderDetail] = useState(false)
   const [blacklisting, setBlacklisting] = useState(false)
   const [isOfficiallyBlocked, setIsOfficiallyBlocked] = useState(false)
+  // 购买前聊天记录导出弹窗
+  const [exportModalOpen, setExportModalOpen] = useState(false)
   const [recallingMessageId, setRecallingMessageId] = useState('')
   const [confirmDialog, setConfirmDialog] = useState<{
     title: string
@@ -1314,30 +1317,59 @@ export function ChatNew() {
     return () => { cancelled = true }
   }, [activeAccountId, activeCid, isActiveBuyerConv])
 
+  // 客户订单请求序号与在途标记：避免旧响应覆盖新会话订单，并让 15 秒轮询跳过在途请求
+  const customerOrdersRequestSeqRef = useRef(0)
+  const customerOrdersInFlightRef = useRef(false)
   const loadCustomerOrders = useCallback(async (silent = false) => {
+    // 15 秒轮询：上一轮请求尚未返回时跳过本轮
+    if (silent && customerOrdersInFlightRef.current) return
+    const seq = ++customerOrdersRequestSeqRef.current
     // 买家会话（咨询别人的商品）没有本账号的客户订单，直接清空跳过加载
     if (isActiveBuyerConv) {
+      customerOrdersInFlightRef.current = false
       setCustomerOrders([])
       return
     }
     if (!activeAccountId || !activeConversation?.otherUserId) {
+      customerOrdersInFlightRef.current = false
       setCustomerOrders([])
       return
     }
+    const requestAccountId = activeAccountId
+    const requestCid = activeCid
     if (!silent) setLoadingOrders(true)
+    customerOrdersInFlightRef.current = true
     try {
       const data = await getCustomerOrders(
-        activeAccountId,
+        requestAccountId,
         activeConversation.otherUserId,
-        activeCid,
+        requestCid,
         activeConversation.itemId,
       )
+      // 过期响应或已切换账号/会话：不更新状态
+      if (
+        seq !== customerOrdersRequestSeqRef.current
+        || activeAccountIdRef.current !== requestAccountId
+        || activeCidRef.current !== requestCid
+      ) {
+        return
+      }
       setCustomerOrders(data)
       setOrderStatusRefreshToken((v) => v + 1)
     } catch (e: any) {
+      if (
+        seq !== customerOrdersRequestSeqRef.current
+        || activeAccountIdRef.current !== requestAccountId
+        || activeCidRef.current !== requestCid
+      ) {
+        return
+      }
       addToast({ message: e.message || '获取客户订单失败', type: 'error' })
     } finally {
-      if (!silent) setLoadingOrders(false)
+      if (seq === customerOrdersRequestSeqRef.current) {
+        customerOrdersInFlightRef.current = false
+        if (!silent) setLoadingOrders(false)
+      }
     }
   }, [activeAccountId, activeCid, activeConversation?.otherUserId, isActiveBuyerConv, addToast])
 
@@ -2209,6 +2241,12 @@ export function ChatNew() {
             </div>
             <div className="flex flex-shrink-0 items-center gap-1.5">
               {activeCid && (
+                <button onClick={() => setExportModalOpen(true)} disabled={!activeConversation?.itemId} className="flex-shrink-0 inline-flex items-center gap-1 px-2 py-1 text-xs rounded border border-blue-200 text-blue-600 hover:bg-blue-50 disabled:opacity-40 dark:border-blue-900/50 dark:text-blue-400 dark:hover:bg-blue-900/20" title={activeConversation?.itemId ? '导出该商品指定时间段的购买前聊天记录（Excel）' : '当前会话无商品信息，无法导出'}>
+                  <FileDown className="w-3.5 h-3.5" />
+                  导出记录
+                </button>
+              )}
+              {activeCid && (
                 <button onClick={handleBlacklistCustomer} disabled={blacklisting} className="flex-shrink-0 inline-flex items-center gap-1 px-2 py-1 text-xs rounded border border-red-200 text-red-500 hover:bg-red-50 disabled:opacity-40" title={isOfficiallyBlocked ? '解除闲鱼官方黑名单' : '加入闲鱼官方黑名单'}>
                   {blacklisting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Ban className="w-3.5 h-3.5" />}
                   {isOfficiallyBlocked ? '解除黑名单' : '加入黑名单'}
@@ -2573,6 +2611,13 @@ export function ChatNew() {
         retrying={!!refundVerifyModal && agreeingRefundNo === refundVerifyModal.order.order_no}
         onClose={() => setRefundVerifyModal(null)}
         onVerified={() => { if (refundVerifyModal) void handleAgreeRefund(refundVerifyModal.order, refundVerifyModal.authToken) }}
+      />
+      <ExportChatModal
+        open={exportModalOpen}
+        onClose={() => setExportModalOpen(false)}
+        accountId={activeAccountId}
+        defaultItemId={activeConversation?.itemId || ''}
+        defaultItemTitle={activeConversation?.itemTitle || ''}
       />
       {previewState && (
         <ImagePreviewModal

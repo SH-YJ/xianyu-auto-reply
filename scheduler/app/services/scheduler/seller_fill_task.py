@@ -43,6 +43,7 @@ from common.models.xy_account import XYAccount
 from common.services.accounts.account_cooldown import DEFAULT_COOLDOWN_SECONDS, account_cooldown_manager
 from common.services.accounts.collect_account_loader import merge_task_and_fallback_account_ids
 from common.services.publish.xianyu_detail_client import XianyuItemDetailClient
+from common.utils.account.cookie_refresh import save_account_cookies_delta
 from common.services.integrations.xianyu_mtop import fetch_proxy_from_api
 
 _INACTIVE_STATUSES = {"inactive", "disabled", "suspended", "deleted"}
@@ -278,8 +279,9 @@ class SellerFillTaskService:
             tried += 1
             client = XianyuItemDetailClient(acc.account_id, acc.cookie, owner_id=acc.owner_id, proxy=proxy)
             result = await client.get_detail(item_id)
-            # 令牌可能已刷新：回写内存账号Cookie，供同账号后续商品复用
-            acc.cookie = client.cookies_str
+            # 令牌可能已刷新：只把变化的 Cookie 字段合并写回数据库，内存账号对象同步且不标记为脏，
+            # 供同账号后续商品复用，本次会话提交时不会整串覆盖数据库
+            await save_account_cookies_delta(acc, client.cookies_str)
 
             if result.get("success"):
                 await self._save_detail(pk, result)

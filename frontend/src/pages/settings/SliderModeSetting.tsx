@@ -73,6 +73,7 @@ export function SliderModeSetting({ value, onSaved }: SliderModeSettingProps) {
         <Select
           value={selectedMode}
           disabled={saving}
+          allowClear={false}
           onChange={(value) => setSelectedMode(value as SliderMode)}
           className="w-full sm:w-44"
           options={[

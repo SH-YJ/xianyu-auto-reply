@@ -4,7 +4,7 @@
  * 账号选择、刷新与日期筛选均由数据总览页统一管理，本组件只负责
  * 按传入的账号与日期拉取并展示来源分布、商品分布、时间分布、地域分布
  */
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useState, useCallback, useRef } from 'react'
 import { motion } from 'framer-motion'
 import { getBrowseSummary, type BrowseSummaryRequest, type ProfileItem } from '@/api/analytics/data_analysis'
 import { useUIStore } from '@/store/uiStore'
@@ -72,10 +72,14 @@ export function BrowseDistribution({ selectedAccountId, date, refreshSignal }: {
     buyerProvinceList: ProfileItem[]
   } | null>(null)
 
+  // 请求序号：快速切换账号/日期时丢弃过期响应，避免旧数据覆盖新状态
+  const requestSeqRef = useRef(0)
+
   /** 获取流量分布数据 */
   const fetchData = useCallback(async () => {
     if (!selectedAccountId || !isDateReady(date)) return
 
+    const seq = ++requestSeqRef.current
     setLoading(true)
     try {
       const params: BrowseSummaryRequest = {
@@ -84,6 +88,7 @@ export function BrowseDistribution({ selectedAccountId, date, refreshSignal }: {
         date_range: buildDateRange(date),
       }
       const result = await getBrowseSummary(params)
+      if (seq !== requestSeqRef.current) return
       if (result.success && result.data) {
         setBrowseData(result.data.data || null)
       } else {
@@ -91,10 +96,11 @@ export function BrowseDistribution({ selectedAccountId, date, refreshSignal }: {
         setBrowseData(null)
       }
     } catch {
+      if (seq !== requestSeqRef.current) return
       addToast({ type: 'error', message: '获取流量分布失败，请稍后重试' })
       setBrowseData(null)
     } finally {
-      setLoading(false)
+      if (seq === requestSeqRef.current) setLoading(false)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedAccountId, date])

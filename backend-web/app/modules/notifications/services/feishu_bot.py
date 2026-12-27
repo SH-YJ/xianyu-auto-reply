@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import re
 import time
@@ -43,6 +44,8 @@ MAX_STOCK_ROWS = 12
 MAX_STOCK_TITLE_LEN = 24
 # 回调去重缓存的有效期（秒），覆盖飞书超时重试窗口
 CALLBACK_DEDUP_TTL = 600
+# 回调签名时间戳最大允许偏差（秒），防止旧请求重放
+FEISHU_SIGNATURE_MAX_SKEW_SECONDS = 300
 
 _SETTING_ENABLED_KEY = "feishu_bot.enabled"
 _SETTING_MODE_KEY = "feishu_bot.mode"
@@ -550,10 +553,16 @@ def verify_feishu_signature(
     signature: str,
 ) -> bool:
     """校验 X-Lark-Signature：sha256(timestamp + nonce + encrypt_key + body)。"""
+    try:
+        timestamp_value = int(str(timestamp or "").strip())
+    except (TypeError, ValueError):
+        return False
+    if abs(int(time.time()) - timestamp_value) > FEISHU_SIGNATURE_MAX_SKEW_SECONDS:
+        return False
     digest = hashlib.sha256(
         f"{timestamp}{nonce}{encrypt_key}".encode("utf-8") + raw_body
     ).hexdigest()
-    return digest == str(signature or "")
+    return hmac.compare_digest(digest, str(signature or ""))
 
 
 def is_feishu_url_verification(payload: Mapping[str, Any]) -> bool:
@@ -620,10 +629,21 @@ async def handle_feishu_callback(
     只负责传输层事务（加解密/签名），业务分发见 dispatch_feishu_payload；
     消息回复通过飞书 API 异步送达。
     """
+    # 公开回调未配置任何校验方式时 fail-closed，避免未授权请求触发业务查询
+    if not config.verification_token and not config.encrypt_key:
+        logger.warning("📱 飞书回调未配置 verification_token 与 encrypt_key，已拒绝")
+        return CallbackOutcome(
+            status_code=403,
+            payload={"code": 403, "msg": "callback auth not configured"},
+        )
+
     encrypted = False
     payload: Dict[str, Any]
+    body_json: Dict[str, Any] = {}
     try:
-        body_json = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        parsed_body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        if isinstance(parsed_body, dict):
+            body_json = parsed_body
         if isinstance(body_json, dict) and body_json.get("encrypt"):
             if not config.encrypt_key:
                 logger.warning("📱 飞书回调收到密文但未配置 encrypt_key，已拒绝")
@@ -641,10 +661,14 @@ async def handle_feishu_callback(
         return CallbackOutcome(status_code=400, payload={"code": 400, "msg": "bad request"})
 
     if config.encrypt_key:
+        # 配置了加密密钥时必须使用密文回调
+        if not encrypted:
+            logger.warning("📱 飞书回调未使用密文，已拒绝")
+            return CallbackOutcome(status_code=403, payload={"code": 403, "msg": "encrypted callback required"})
         signature = headers.get("X-Lark-Signature", "")
         timestamp = headers.get("X-Lark-Request-Timestamp", "")
         nonce = headers.get("X-Lark-Request-Nonce", "")
-        if signature and not verify_feishu_signature(
+        if not signature or not timestamp or not nonce or not verify_feishu_signature(
             config.encrypt_key,
             timestamp=timestamp,
             nonce=nonce,
@@ -653,6 +677,20 @@ async def handle_feishu_callback(
         ):
             logger.warning("📱 飞书回调签名校验失败")
             return CallbackOutcome(status_code=403, payload={"code": 403, "msg": "signature mismatch"})
+
+    # verification_token：配置了则强制校验（缺失或不匹配一律拒绝）
+    if config.verification_token:
+        header = payload.get("header")
+        token = str(
+            (header.get("token") if isinstance(header, Mapping) else "")
+            or payload.get("token")
+            or ""
+        )
+        if not token or not hmac.compare_digest(
+            token.encode("utf-8"), config.verification_token.encode("utf-8")
+        ):
+            logger.warning("📱 飞书回调 token 校验失败")
+            return CallbackOutcome(status_code=403, payload={"code": 403, "msg": "token mismatch"})
 
     if is_feishu_url_verification(payload):
         return CallbackOutcome(payload=build_url_verification_response(payload, encrypted=encrypted, encrypt_key=config.encrypt_key))
@@ -682,7 +720,9 @@ async def dispatch_feishu_payload(
     # verification_token：配置了则强制校验（长连接模式下 header 可能无 token，跳过）
     if config.verification_token:
         token = str(payload.get("header", {}).get("token") or payload.get("token") or "")
-        if token and token != config.verification_token:
+        if token and not hmac.compare_digest(
+            token.encode("utf-8"), config.verification_token.encode("utf-8")
+        ):
             logger.warning("📱 飞书回调 token 校验失败")
             return CallbackOutcome(status_code=403, payload={"code": 403, "msg": "token mismatch"})
 

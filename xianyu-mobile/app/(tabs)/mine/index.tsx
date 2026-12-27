@@ -5,6 +5,7 @@ import { useColorScheme } from 'react-native';
 import Constants from 'expo-constants';
 import { colors, spacing, typography } from '@/lib/theme';
 import { useAuthStore } from '@/stores/auth';
+import { logout as apiLogout } from '@/api/wrappers/auth';
 import { useConfigStore } from '@/stores/config';
 import {
   Settings,
@@ -38,6 +39,11 @@ export default function MineScreen() {
   const goFeatures = () => router.push('/(tabs)/mine/features');
 
   async function handleLogout() {
+    try {
+      await apiLogout();
+    } catch {
+      // 服务端撤销失败（网络异常/token 已失效）也继续本地清理
+    }
     await logout();
     router.replace('/(onboarding)/login');
   }

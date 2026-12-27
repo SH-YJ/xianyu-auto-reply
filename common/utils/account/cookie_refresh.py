@@ -7,6 +7,8 @@ Cookie刷新工具模块
 3. 从响应头的Set-Cookie中提取新Cookie
 4. 合并新旧Cookie
 5. 更新数据库中的Cookie
+   - 响应 Set-Cookie / 接口下发的新字段：统一走 merge_and_save_account_cookies（行锁保护下的字段级合并）
+   - 整套新Cookie（登录、全量续期）：update_account_cookies_in_db（行锁保护下的整串替换）
 6. Session过期时触发后台异步密码登录（不阻塞当前任务）
 
 参照自动发货模块（BaseShippingService._handle_response_cookies）实现
@@ -15,12 +17,13 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Iterable, Mapping, Optional, Tuple
 
 import aiohttp
 from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
 
 from common.models.xy_account import XYAccount
 from common.utils.crypto.internal_auth import (
@@ -270,45 +273,336 @@ async def get_account_by_identity(
         return await _query(db_session)
 
 
+class AccountCookieNotFoundError(LookupError):
+    """按 account_id 未在数据库中找到账号，Cookie 无法合并写回。"""
+
+
+def cookie_dict_to_string(cookies: Mapping[str, str]) -> str:
+    """Cookie 字典转 Cookie 字符串（与 merge_cookies 的输出格式一致）"""
+    return "; ".join(f"{name}={value}" for name, value in cookies.items())
+
+
+def _merge_cookie_fields(
+    current_cookies_str: Optional[str],
+    new_cookies: Optional[Mapping[str, Optional[str]]],
+    delete_keys: Iterable[str],
+) -> Dict[str, str]:
+    """在当前 Cookie 的基础上应用字段级增量（纯函数，不涉及数据库）。
+
+    - delete_keys 指定的字段删除；
+    - new_cookies 中值为 None 或空串的字段删除（服务端下发过期 Cookie 即为此形态），其余覆盖；
+    - 未被本次修改的字段保持 current_cookies_str 中的值。
+    """
+    merged = parse_cookie_string(current_cookies_str or "")
+    for key in delete_keys or ():
+        merged.pop(str(key).strip(), None)
+    for name, value in (new_cookies or {}).items():
+        clean_name = str(name).strip()
+        if not clean_name:
+            continue
+        if value is None or str(value) == "":
+            merged.pop(clean_name, None)
+        else:
+            merged[clean_name] = str(value)
+    return merged
+
+
+def diff_cookie_strings(
+    old_cookies_str: Optional[str],
+    new_cookies_str: Optional[str],
+) -> Tuple[Dict[str, str], Tuple[str, ...]]:
+    """比较新旧 Cookie 字符串，推导字段级增量
+
+    供只能拿到「请求后完整 Cookie 串」的调用方使用：新串中新增或取值变化的字段作为覆盖项，
+    旧串存在而新串缺失的字段作为删除项。未变化的字段不会进入增量，
+    因此不会用调用方内存中的旧值覆盖数据库里其它路径刚写入的新值。
+
+    Args:
+        old_cookies_str: 请求前的 Cookie 字符串
+        new_cookies_str: 请求后的 Cookie 字符串
+
+    Returns:
+        (需覆盖的字段映射, 需删除的字段名元组)
+    """
+    old_cookies = parse_cookie_string(old_cookies_str or "")
+    new_cookies = parse_cookie_string(new_cookies_str or "")
+    changed = {
+        name: value
+        for name, value in new_cookies.items()
+        if old_cookies.get(name) != value
+    }
+    deleted = tuple(name for name in old_cookies if name not in new_cookies)
+    return changed, deleted
+
+
+async def _lock_account_for_update(
+    db_session: AsyncSession,
+    account_id: str,
+    *,
+    owner_id: Optional[int] = None,
+    account_pk: Optional[int] = None,
+) -> Optional[XYAccount]:
+    """在当前事务内 SELECT ... FOR UPDATE 锁定账号行，并读取数据库中的最新值
+
+    命中顺序与 get_account_by_identity 一致：优先 owner_id + account_id，其次 account_id 最新一条；
+    传入 account_pk 时追加主键条件。populate_existing=True 保证即使调用方会话的 identity map
+    中已有该账号对象，也会用加锁读到的最新行值覆盖，避免基于过期的内存值做合并。
+
+    Returns:
+        账号对象（已在 db_session 中加锁）；未找到返回 None
+    """
+    stmt = select(XYAccount).where(XYAccount.account_id == account_id)
+    if account_pk is not None:
+        stmt = stmt.where(XYAccount.id == account_pk)
+    if owner_id is not None:
+        stmt = stmt.order_by(XYAccount.owner_id != owner_id, XYAccount.id.desc())
+    else:
+        stmt = stmt.order_by(XYAccount.id.desc())
+    stmt = (
+        stmt.limit(1)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    result = await db_session.execute(stmt)
+    return result.scalars().first()
+
+
+def _sync_account_cookie_in_memory(account: Any, cookie_value: str, metadata_json: Any = None) -> None:
+    """把最新的 Cookie 同步到调用方内存中的账号对象
+
+    ORM 实例只同步值、不标记为脏：调用方会话后续提交时不会把这份内存快照整体覆盖回数据库；
+    非 ORM 对象（如仅用于承载字段的轻量对象）直接赋值。
+    """
+    if hasattr(account, "_sa_instance_state"):
+        set_committed_value(account, "cookie", cookie_value)
+        if metadata_json is not None:
+            set_committed_value(account, "metadata_json", metadata_json)
+        return
+    account.cookie = cookie_value
+
+
+async def merge_and_save_account_cookies(
+    db_session: Optional[AsyncSession],
+    account_id: str,
+    new_cookies: Optional[Mapping[str, Optional[str]]],
+    *,
+    delete_keys: Iterable[str] = (),
+    owner_id: Optional[int] = None,
+    account_pk: Optional[int] = None,
+    commit: bool = True,
+    account: Optional[XYAccount] = None,
+) -> Dict[str, str]:
+    """把本次获得的 Cookie 字段增量合并写回数据库（全项目唯一的 Cookie 合并回写入口）
+
+    收到闲鱼响应的 Set-Cookie、滑块/续期/Token 接口下发的新 Cookie 字段后，统一调用本函数，
+    不要在调用方「读取整份 Cookie → 修改 → 整体覆盖写回」。合并始终在数据库行锁
+    （SELECT ... FOR UPDATE）保护下进行：并发的多条路径按字段叠加，互不覆盖丢字段；
+    未被本次修改的字段保留数据库中的最新值。
+
+    Args:
+        db_session: 数据库会话。传 None 时内部自建会话并自行提交；
+            传入调用方会话时在该会话的事务内加锁合并，由 commit 参数决定是否提交。
+        account_id: 账号ID（account_id字段）
+        new_cookies: 本次获得的 Cookie 字段。值为 None 或空串表示删除该字段，其余覆盖。
+        delete_keys: 需要删除的 Cookie 字段名
+        owner_id: 所属用户ID，传入后优先命中 owner_id + account_id 的账号行
+        account_pk: 账号主键，传入后追加主键条件精确定位
+        commit: 是否提交事务。调用方已持有同一会话的事务时传 False，
+            仅执行加锁合并并 flush，由调用方统一提交或回滚
+        account: 调用方内存中的同账号 ORM 对象（可选）。成功后同步为合并结果且不标记为脏，
+            避免调用方会话后续提交时把内存快照整体覆盖回数据库
+
+    Returns:
+        合并后的完整 Cookie 字典（内存与数据库一致）
+
+    Raises:
+        AccountCookieNotFoundError: 数据库中未找到账号
+        Exception: 数据库读写或提交失败时原样抛出，由调用方决定如何处理
+    """
+    if db_session is None:
+        from common.db.session import async_session_maker
+
+        async with async_session_maker() as owned_session:
+            return await merge_and_save_account_cookies(
+                owned_session,
+                account_id,
+                new_cookies,
+                delete_keys=delete_keys,
+                owner_id=owner_id,
+                account_pk=account_pk,
+                commit=True,
+                account=account,
+            )
+
+    locked_account = await _lock_account_for_update(
+        db_session, account_id, owner_id=owner_id, account_pk=account_pk
+    )
+    if locked_account is None:
+        raise AccountCookieNotFoundError(
+            f"【{account_id}】数据库中未找到账号，无法合并写回Cookie"
+        )
+
+    merged_cookies = _merge_cookie_fields(locked_account.cookie, new_cookies, delete_keys)
+    merged_cookies_str = cookie_dict_to_string(merged_cookies)
+    locked_account.cookie = merged_cookies_str
+    locked_account.metadata_json = clear_cookie_refresh_snapshot(locked_account.metadata_json)
+    db_session.add(locked_account)
+    await db_session.flush()
+    if commit:
+        await db_session.commit()
+
+    if account is not None and account is not locked_account:
+        # 只同步内存值、不标记为脏：调用方会话后续提交时不会把这份快照整体覆盖回数据库
+        _sync_account_cookie_in_memory(account, merged_cookies_str, locked_account.metadata_json)
+    return merged_cookies
+
+
+async def apply_cookie_updates_to_account(
+    account_id: str,
+    current_cookies_str: str,
+    new_cookies: Mapping[str, str],
+    *,
+    delete_keys: Iterable[str] = (),
+    owner_id: Optional[int] = None,
+) -> Tuple[str, bool]:
+    """Set-Cookie 摄入路径统一使用的「字段级合并 + 写库」封装
+
+    - 写库成功：返回行锁保护下合并出的完整 Cookie 字符串，调用方据此同步内存，保证内存与数据库一致；
+    - 写库失败（账号不存在或数据库异常）：记录日志，并返回「内存 Cookie 串 + 本次增量」的合并结果，
+      保证调用方随后的令牌过期重试仍能使用新令牌。失败不会被隐藏，通过第二个返回值告知调用方。
+
+    Args:
+        account_id: 账号ID
+        current_cookies_str: 调用方内存中的当前 Cookie 字符串（仅在写库失败时作为兜底）
+        new_cookies: 本次从响应中提取的 Cookie 字段
+        delete_keys: 需要删除的 Cookie 字段名
+        owner_id: 所属用户ID
+
+    Returns:
+        (合并后的 Cookie 字符串, 是否已写入数据库)
+    """
+    if not account_id:
+        # 未提供账号标识时无法写库，只在内存中合并
+        fallback = _merge_cookie_fields(current_cookies_str, new_cookies, delete_keys)
+        return cookie_dict_to_string(fallback), False
+    try:
+        merged = await merge_and_save_account_cookies(
+            None,
+            account_id,
+            new_cookies,
+            delete_keys=delete_keys,
+            owner_id=owner_id,
+        )
+        return cookie_dict_to_string(merged), True
+    except AccountCookieNotFoundError as exc:
+        logger.warning(str(exc))
+    except Exception as exc:
+        logger.error(
+            f"【{account_id}】合并Cookie字段写回数据库失败: {type(exc).__name__}: {exc}"
+        )
+    fallback = _merge_cookie_fields(current_cookies_str, new_cookies, delete_keys)
+    return cookie_dict_to_string(fallback), False
+
+
+async def save_account_cookies_delta(
+    account: XYAccount,
+    new_cookies_str: Optional[str],
+    *,
+    owner_id: Optional[int] = None,
+) -> bool:
+    """把请求后得到的「完整 Cookie 串」相对账号对象当前 Cookie 的变化，以字段级增量合并写回数据库
+
+    适用于只能拿到完整 Cookie 串的调用方（mtop、发布等客户端回传 cookies_str 的场景）：
+    1. 与账号对象内存中的 Cookie 比较，推导出本次新增、变化的字段（不推导删除，
+       避免调用方基线落后于数据库时误删其它路径刚写入的字段；删除请显式走 delete_keys）；
+    2. 没有变化时不产生任何数据库写入；
+    3. 增量经 merge_and_save_account_cookies 在行锁保护下合并，未修改的字段保留数据库最新值；
+    4. 内存中的账号对象同步为合并结果且不标记为脏，调用方会话后续提交不会整体覆盖数据库。
+
+    Args:
+        account: 调用方内存中的账号 ORM 对象
+        new_cookies_str: 请求后得到的完整 Cookie 字符串
+        owner_id: 所属用户ID，不传时取 account.owner_id
+
+    Returns:
+        数据库已与内存一致（无变化或写库成功）返回 True；写库失败返回 False，
+        此时内存仍同步为新值，仅本次会话内生效
+    """
+    if account is None or not new_cookies_str:
+        return True
+    if owner_id is None:
+        owner_id = account.owner_id
+
+    # 只推导新增/变化的字段：字段删除必须由调用方通过 merge_and_save_account_cookies 的
+    # delete_keys 显式指定，避免因调用方的基线落后于数据库而把其它路径刚写入的字段误删
+    new_cookies, _deleted_keys = diff_cookie_strings(account.cookie or "", new_cookies_str)
+    if not new_cookies:
+        return True
+
+    try:
+        await merge_and_save_account_cookies(
+            None,
+            account.account_id,
+            new_cookies,
+            owner_id=owner_id,
+            account=account,
+        )
+        return True
+    except AccountCookieNotFoundError as exc:
+        logger.warning(str(exc))
+    except Exception as exc:
+        logger.error(
+            f"【{account.account_id}】合并Cookie字段写回数据库失败: {type(exc).__name__}: {exc}"
+        )
+    # 写库失败：内存仍同步到最新，供同一流程内的后续请求复用（本次不落库）
+    _sync_account_cookie_in_memory(account, new_cookies_str)
+    return False
+
+
 async def update_account_cookies_in_db(
     account_id: str,
     new_cookies_str: str,
     owner_id: Optional[int] = None,
     session: Optional[AsyncSession] = None,
 ) -> bool:
-    """更新数据库中账号的Cookie
-    
+    """用一份全新的 Cookie 字符串整体替换数据库中账号的 Cookie
+
+    仅用于「整串替换」语义的场景（密码登录、扫码登录、浏览器全量续期等产生的一整套新 Cookie）。
+    从响应 Set-Cookie 等途径获得部分新字段时，必须改用 merge_and_save_account_cookies /
+    apply_cookie_updates_to_account 做字段级合并，不要先在内存里合并再整体覆盖。
+
+    替换同样在数据库行锁保护下进行，避免与并发的字段级合并互相覆盖。
+
     Args:
         account_id: 账号ID（account_id字段）
-        new_cookies_str: 新的Cookie字符串
+        new_cookies_str: 新的完整Cookie字符串
         owner_id: 所属用户ID，传入后优先按 owner_id + account_id 精确命中
         session: 可选的数据库会话，为None时自动创建
         
     Returns:
         是否更新成功
     """
+    async def _overwrite(db_session: AsyncSession) -> bool:
+        account = await _lock_account_for_update(db_session, account_id, owner_id=owner_id)
+        if not account:
+            logger.warning(f"【{account_id}】数据库中未找到账号，无法更新Cookie")
+            return False
+        account.cookie = new_cookies_str
+        account.metadata_json = clear_cookie_refresh_snapshot(account.metadata_json)
+        db_session.add(account)
+        await db_session.commit()
+        return True
+
     try:
         if session:
-            account = await get_account_by_identity(account_id, owner_id=owner_id, session=session)
-            if not account:
-                logger.warning(f"【{account_id}】数据库中未找到账号，无法更新Cookie")
-                return False
-            account.cookie = new_cookies_str
-            account.metadata_json = clear_cookie_refresh_snapshot(account.metadata_json)
-            session.add(account)
-            await session.commit()
+            updated = await _overwrite(session)
         else:
             from common.db.session import async_session_maker
             async with async_session_maker() as db_session:
-                account = await get_account_by_identity(account_id, owner_id=owner_id, session=db_session)
-                if not account:
-                    logger.warning(f"【{account_id}】数据库中未找到账号，无法更新Cookie")
-                    return False
-                account.cookie = new_cookies_str
-                account.metadata_json = clear_cookie_refresh_snapshot(account.metadata_json)
-                db_session.add(account)
-                await db_session.commit()
-        
+                updated = await _overwrite(db_session)
+
+        if not updated:
+            return False
         logger.info(f"【{account_id}】令牌过期后已更新Cookie到数据库")
         return True
     except Exception as e:

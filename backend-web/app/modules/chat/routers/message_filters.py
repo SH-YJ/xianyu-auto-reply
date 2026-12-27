@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException
+from loguru import logger
 from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -150,14 +151,20 @@ async def _create_message_filter_records(
                         "filter_type": filter_type,
                     },
                 )
-                await session.commit()
+                # 必须在同一连接同一事务内、commit 之前取回自增 ID
                 result = await session.execute(last_insert_sql)
                 row = result.fetchone()
+                await session.commit()
                 if row is not None:
                     created_ids.append(row.id)
             except Exception as exc:
                 await session.rollback()
-                error_message = "已存在" if "Duplicate entry" in str(exc) else str(exc)
+                logger.warning(
+                    f"创建消息过滤规则失败: account_id={account_id}, "
+                    f"keyword={normalized_keyword}, filter_type={filter_type}, "
+                    f"error={type(exc).__name__}: {exc}"
+                )
+                error_message = "已存在" if "Duplicate entry" in str(exc) else "创建失败，请稍后重试"
                 failed_items.append(
                     {
                         "account_id": account_id,
@@ -412,9 +419,6 @@ async def batch_delete_message_filters(
     if not request.ids:
         return ApiResponse(success=False, message="请选择要删除的规则")
     
-    # 获取用户所有账号
-    user_account_ids = set(await account_service.list_account_ids(current_user.id))
-    
     # 查询要删除的规则
     placeholders = ", ".join([f":id_{i}" for i in range(len(request.ids))])
     params = {f"id_{i}": id for i, id in enumerate(request.ids)}
@@ -424,10 +428,16 @@ async def batch_delete_message_filters(
         params
     )
     rows = result.fetchall()
-    
-    # 验证权限，只删除用户有权限的规则
-    valid_ids = [row.id for row in rows if row.account_id in user_account_ids]
-    
+
+    # 管理员可删除任意账号下的规则，普通用户仅能删除自己账号下的规则
+    owner_id, is_admin = resolve_owner_scope(current_user)
+    if is_admin:
+        valid_ids = [row.id for row in rows]
+    else:
+        # 获取用户所有账号
+        user_account_ids = set(await account_service.list_account_ids(current_user.id))
+        valid_ids = [row.id for row in rows if row.account_id in user_account_ids]
+        
     if not valid_ids:
         return ApiResponse(success=False, message="没有可删除的规则")
     

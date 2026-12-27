@@ -10,10 +10,20 @@ import asyncio
 import hashlib
 import json
 import time
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 import aiohttp
 from loguru import logger
+
+from common.utils.account.cookie_refresh import (
+    apply_cookie_updates_to_account,
+    extract_cookies_from_response,
+)
+from common.utils.account.proxy import (
+    AiohttpProxyRoute,
+    get_account_proxy_route,
+    resolve_aiohttp_proxy_route,
+)
 
 APP_KEY = "34839810"
 USER_QUERY_URL = "https://h5api.m.goofish.com/h5/mtop.taobao.idlemessage.pc.user.query/4.0/"
@@ -40,6 +50,7 @@ async def get_buyer_fish_nick(
     cookies_str: str,
     chat_id: str,
     account_id: str = "",
+    proxy_config: Optional[Mapping[str, Any]] = None,
 ) -> Optional[str]:
     """获取买家的闲鱼明文昵称
 
@@ -49,7 +60,9 @@ async def get_buyer_fish_nick(
     Args:
         cookies_str: 当前账号的 cookie 字符串
         chat_id: 聊天会话ID（sessionId）
-        account_id: 账号ID，仅用于日志标识
+        account_id: 账号ID，用于日志标识及令牌过期时合并写回数据库Cookie
+        proxy_config: 可选，调用方（如 WebSocket 实例）已解析好的账号代理配置；
+            不传时按 account_id 从数据库读取。账号配置了代理时请求走代理，与长连接保持同一出口 IP
 
     Returns:
         闲鱼昵称（明文），获取失败返回 None
@@ -57,7 +70,13 @@ async def get_buyer_fish_nick(
     if not cookies_str or not chat_id:
         return None
 
-    return await _fetch_fish_nick(cookies_str, chat_id, account_id, retry_count=0)
+    if proxy_config is not None:
+        proxy_route = resolve_aiohttp_proxy_route(proxy_config, account_id=account_id)
+    else:
+        proxy_route = await get_account_proxy_route(account_id)
+    return await _fetch_fish_nick(
+        cookies_str, chat_id, account_id, retry_count=0, proxy_route=proxy_route
+    )
 
 
 async def _fetch_fish_nick(
@@ -65,6 +84,7 @@ async def _fetch_fish_nick(
     chat_id: str,
     account_id: str,
     retry_count: int,
+    proxy_route: AiohttpProxyRoute = AiohttpProxyRoute(),
 ) -> Optional[str]:
     """内部实现：发起请求获取买家昵称，令牌过期时刷新Cookie重试
 
@@ -73,6 +93,7 @@ async def _fetch_fish_nick(
         chat_id: 聊天会话ID
         account_id: 账号ID（日志用）
         retry_count: 当前重试次数
+        proxy_route: 账号代理路由（socks 代理由会话 connector 承担，HTTP 代理走请求级 proxy 参数）
 
     Returns:
         闲鱼昵称（明文），获取失败返回 None
@@ -104,12 +125,13 @@ async def _fetch_fish_nick(
             "cookie": cookies_str.replace("\n", "").replace("\r", ""),
         }
 
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(connector=proxy_route.connector) as session:
             async with session.post(
                 USER_QUERY_URL,
                 params=params,
                 data={"data": data_str},
                 headers=headers,
+                proxy=proxy_route.request_proxy,
                 timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
             ) as resp:
                 # 从响应中提取新Cookie（令牌过期时服务端会返回新的_m_h5_tk）
@@ -136,7 +158,11 @@ async def _fetch_fish_nick(
                         )
                         await asyncio.sleep(0.5)
                         return await _fetch_fish_nick(
-                            updated_cookies_str, chat_id, account_id, retry_count + 1
+                            updated_cookies_str,
+                            chat_id,
+                            account_id,
+                            retry_count + 1,
+                            proxy_route=proxy_route,
                         )
 
                     logger.warning(
@@ -162,7 +188,9 @@ async def _fetch_fish_nick(
         logger.warning(f"【{account_id}】获取买家昵称异常: chat_id={chat_id}, error={e}")
         if retry_count < MAX_RETRY:
             await asyncio.sleep(0.5)
-            return await _fetch_fish_nick(cookies_str, chat_id, account_id, retry_count + 1)
+            return await _fetch_fish_nick(
+                cookies_str, chat_id, account_id, retry_count + 1, proxy_route=proxy_route
+            )
         return None
 
 
@@ -171,7 +199,7 @@ async def _handle_response_cookies(
     old_cookies_str: str,
     account_id: str,
 ) -> str:
-    """处理响应中的Set-Cookie，合并到本地Cookie并更新数据库
+    """处理响应中的Set-Cookie，合并写回数据库
 
     令牌过期时服务端会在响应头中返回新的cookie（包含新的_m_h5_tk），
     存储后重试请求即可使用新的token签名。
@@ -185,18 +213,15 @@ async def _handle_response_cookies(
         合并后的Cookie字符串（如果没有新Cookie则返回原始字符串）
     """
     try:
-        from common.utils.account.cookie_refresh import (
-            extract_cookies_from_response, merge_cookies,
-            update_account_cookies_in_db
-        )
-
         new_cookies = extract_cookies_from_response(response)
         if new_cookies:
-            merged_str = merge_cookies(old_cookies_str, new_cookies)
-            # 写入数据库
-            await update_account_cookies_in_db(account_id, merged_str)
+            # 响应 Set-Cookie 中的新字段在行锁保护下合并写回数据库，并返回合并结果供重试使用
+            merged_str, saved = await apply_cookie_updates_to_account(
+                account_id, old_cookies_str, new_cookies
+            )
             logger.info(
-                f"【{account_id}】[获取昵称]已从响应中合并 {len(new_cookies)} 个Cookie字段并更新到数据库"
+                f"【{account_id}】[获取昵称]已从响应中合并 {len(new_cookies)} 个Cookie字段，"
+                f"{'已更新到数据库' if saved else '但写入数据库失败'}"
             )
             return merged_str
     except Exception as e:

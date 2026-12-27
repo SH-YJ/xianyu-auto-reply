@@ -182,6 +182,7 @@ export function TokenApiModeSetting({
           <Select
             value={selectedMode}
             disabled={saving || testing}
+            allowClear={false}
             onChange={(value) => handleModeChange(value as TokenApiMode)}
             className="w-full sm:w-44"
             options={[

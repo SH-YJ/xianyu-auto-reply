@@ -15,21 +15,65 @@ version.json 格式示例：
 {
     "version": "1.1.0",
     "description": "1. 修复xxx\\n2. 新增xxx",
-    "filename": "app-v1.1.0.zip"
+    "filename": "app-v1.1.0.zip",
+    "md5": "更新包 app-v1.1.0.zip 的 MD5 十六进制摘要",
+    "sha256": "更新包 app-v1.1.0.zip 的 SHA256 十六进制摘要"
 }
+
+注意：服务端必须提供 md5 或 sha256（建议两者都提供），客户端对缺少校验值的
+version.json 采取 fail-closed 策略——无法验证更新包完整性时中止下载，不执行更新。
 """
+import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import urllib.request
 import urllib.error
+import zipfile
 from pathlib import Path
 
 from launcher.version import CURRENT_VERSION
 
 # 更新服务器地址（从 data/update_config.json 读取）
 _DEFAULT_UPDATE_URL = "https://xy-update.zhinianboke.com"
+
+# 安全文件名：仅允许字母、数字、点、下划线、横线
+_SAFE_FILENAME_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
+
+# bat 脚本中直接拼接的路径不允许包含的危险字符（含换行，防止脚本注入）
+_BAT_UNSAFE_CHARS = ("'", '"', "`", "%", "&", "|", "<", ">", "\r", "\n")
+
+# 更新包最大下载大小（500MB），防止异常/恶意响应耗尽磁盘与内存
+_MAX_DOWNLOAD_BYTES = 500 * 1024 * 1024
+
+# 更新服务器地址必须使用 HTTPS
+_HTTPS_REQUIRED_ERROR = "更新地址必须使用 HTTPS"
+
+
+def _is_safe_update_filename(filename: str) -> bool:
+    """校验更新包文件名是否是安全的 basename 且扩展名为 .zip。"""
+    if not isinstance(filename, str) or not filename:
+        return False
+    if Path(filename).name != filename:
+        return False
+    if ".." in filename:
+        return False
+    if not _SAFE_FILENAME_PATTERN.fullmatch(filename):
+        return False
+    return Path(filename).suffix.lower() == ".zip"
+
+
+def _compute_file_hashes(file_path: Path) -> tuple[str, str]:
+    """计算文件的 MD5 与 SHA256 十六进制摘要。"""
+    md5 = hashlib.md5()
+    sha256 = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            md5.update(chunk)
+            sha256.update(chunk)
+    return md5.hexdigest(), sha256.hexdigest()
 
 
 def _get_update_url() -> str:
@@ -86,6 +130,7 @@ def check_update() -> dict:
         - description: str 更新说明
         - filename: str 下载文件名
         - md5: str 文件MD5校验值
+        - sha256: str 文件SHA256校验值
         - error: str 错误信息（正常时为空）
     """
     result = {
@@ -94,10 +139,16 @@ def check_update() -> dict:
         "remote_version": "",
         "description": "",
         "filename": "",
+        "md5": "",
+        "sha256": "",
         "error": "",
     }
 
     update_url = _get_update_url()
+    if not update_url.startswith("https://"):
+        result["error"] = _HTTPS_REQUIRED_ERROR
+        return result
+
     version_url = f"{update_url}/version.json"
 
     try:
@@ -120,6 +171,8 @@ def check_update() -> dict:
     result["remote_version"] = remote_ver
     result["description"] = data.get("description", "无更新说明")
     result["filename"] = data.get("filename", "")
+    result["md5"] = str(data.get("md5") or "")
+    result["sha256"] = str(data.get("sha256") or "")
 
     if _compare_versions(CURRENT_VERSION, remote_ver):
         result["has_update"] = True
@@ -128,13 +181,17 @@ def check_update() -> dict:
 
 
 def download_update(filename: str,
-                    progress_callback=None) -> dict:
+                    progress_callback=None,
+                    expected_md5: str | None = None,
+                    expected_sha256: str | None = None) -> dict:
     """
     下载新版本压缩包到临时目录
 
     Args:
         filename: 下载文件名（如 app-v1.1.0.zip）
         progress_callback: 进度回调函数，参数为(已下载字节, 总字节)
+        expected_md5: 可选，期望的 MD5 校验值；提供时下载后比对
+        expected_sha256: 可选，期望的 SHA256 校验值；提供时下载后比对
     Returns:
         字典包含:
         - success: bool 是否下载成功
@@ -143,7 +200,15 @@ def download_update(filename: str,
     """
     result = {"success": False, "file_path": "", "error": ""}
 
+    if not _is_safe_update_filename(filename):
+        result["error"] = f"非法的更新文件名: {filename}"
+        return result
+
     update_url = _get_update_url()
+    if not update_url.startswith("https://"):
+        result["error"] = _HTTPS_REQUIRED_ERROR
+        return result
+
     download_url = f"{update_url}/{filename}"
 
     # 临时目录用于存放下载文件
@@ -156,20 +221,67 @@ def download_update(filename: str,
         req.add_header("User-Agent", "XianyuAutoReply-Updater")
         with urllib.request.urlopen(req, timeout=90) as resp:
             total = int(resp.headers.get("Content-Length", 0))
+            if total > _MAX_DOWNLOAD_BYTES:
+                try:
+                    if local_path.exists():
+                        local_path.unlink()
+                except OSError:
+                    pass
+                result["error"] = (
+                    f"更新包大小超过限制（{_MAX_DOWNLOAD_BYTES // (1024 * 1024)}MB），已中止下载"
+                )
+                return result
             downloaded = 0
 
             with open(local_path, "wb") as f:
                 while True:
-                    chunk = resp.read(8192)
+                    chunk = resp.read(65536)
                     if not chunk:
                         break
-                    f.write(chunk)
                     downloaded += len(chunk)
+                    if downloaded > _MAX_DOWNLOAD_BYTES:
+                        raise ValueError(
+                            f"更新包大小超过限制（{_MAX_DOWNLOAD_BYTES // (1024 * 1024)}MB），已中止下载"
+                        )
+                    f.write(chunk)
                     if progress_callback and total > 0:
                         progress_callback(downloaded, total)
     except Exception as e:
+        try:
+            if local_path.exists():
+                local_path.unlink()
+        except OSError:
+            pass
         result["error"] = f"下载失败: {str(e)}"
         return result
+
+    # 下载完成后按需校验完整性
+    if expected_md5 or expected_sha256:
+        try:
+            actual_md5, actual_sha256 = _compute_file_hashes(local_path)
+        except Exception as e:
+            try:
+                local_path.unlink()
+            except OSError:
+                pass
+            result["error"] = f"校验更新包失败: {str(e)}"
+            return result
+
+        md5_mismatch = (
+            bool(expected_md5)
+            and actual_md5.lower() != str(expected_md5).strip().lower()
+        )
+        sha256_mismatch = (
+            bool(expected_sha256)
+            and actual_sha256.lower() != str(expected_sha256).strip().lower()
+        )
+        if md5_mismatch or sha256_mismatch:
+            try:
+                local_path.unlink()
+            except OSError:
+                pass
+            result["error"] = "更新包校验失败（校验值不匹配），文件可能已损坏"
+            return result
 
     result["success"] = True
     result["file_path"] = str(local_path)
@@ -195,6 +307,22 @@ def apply_update(zip_path: str) -> dict:
     """
     result = {"success": False, "error": ""}
 
+    # 校验更新包路径：必须位于系统临时目录的 xianyu_update 目录下且为安全文件名，
+    # 防止外部路径注入到后续生成的 bat 脚本。
+    try:
+        temp_root = (Path(tempfile.gettempdir()) / "xianyu_update").resolve()
+        resolved_zip = Path(zip_path).resolve()
+        if resolved_zip.parent != temp_root:
+            result["error"] = "更新包路径不合法"
+            return result
+    except (TypeError, ValueError, OSError):
+        result["error"] = "更新包路径不合法"
+        return result
+    if not _is_safe_update_filename(resolved_zip.name):
+        result["error"] = "更新包文件名不合法"
+        return result
+    zip_path = str(resolved_zip)
+
     # 确定当前程序目录
     from launcher.frozen_detect import is_frozen, get_project_root
     if is_frozen():
@@ -205,12 +333,53 @@ def apply_update(zip_path: str) -> dict:
         app_dir = get_project_root()
         exe_name = "main.exe"
 
+    # 生成 bat 前校验压缩包成员路径：拒绝绝对路径、.. 路径段与逃出目标目录的成员
+    try:
+        zip_root = app_dir.resolve()
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for member_name in zf.namelist():
+                normalized = member_name.replace("\\", "/")
+                if (
+                    not normalized
+                    or normalized.startswith("/")
+                    or re.match(r"^[A-Za-z]:", normalized)
+                ):
+                    result["error"] = f"更新包包含非法路径: {member_name}"
+                    return result
+                parts = [p for p in normalized.split("/") if p not in ("", ".")]
+                if any(p == ".." for p in parts):
+                    result["error"] = f"更新包包含非法路径: {member_name}"
+                    return result
+                target = zip_root.joinpath(*parts).resolve() if parts else zip_root
+                try:
+                    target.relative_to(zip_root)
+                except ValueError:
+                    result["error"] = f"更新包包含越界路径: {member_name}"
+                    return result
+    except (zipfile.BadZipFile, OSError) as e:
+        result["error"] = f"更新包损坏或无法读取: {e}"
+        return result
+
     # 生成更新bat脚本
     bat_path = Path(tempfile.gettempdir()) / "xianyu_update" / "do_update.bat"
 
     # data目录路径（包含激活码、配置、数据库等用户数据）
     data_dir = app_dir / "data"
     backup_dir = Path(tempfile.gettempdir()) / "xianyu_update" / "data_backup"
+
+    # 生成 bat 前校验所有将拼接进脚本的路径，避免危险字符导致命令注入
+    for label, value in (
+        ("更新包", resolved_zip),
+        ("程序目录", app_dir),
+        ("程序文件名", exe_name),
+        ("更新脚本", bat_path),
+        ("数据目录", data_dir),
+        ("备份目录", backup_dir),
+    ):
+        text_value = str(value)
+        if any(ch in text_value for ch in _BAT_UNSAFE_CHARS):
+            result["error"] = f"{label}路径包含非法字符，无法生成更新脚本"
+            return result
 
     # bat脚本内容：停止所有服务 → 备份data → 解压覆盖 → 恢复data → 重启
     bat_content = f"""@echo off

@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Mapping, Optional
 
 import aiohttp
 from loguru import logger
@@ -20,7 +20,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from common.models.xy_account import XYAccount
 from common.utils.text.text_utils import safe_str
 from common.models.xy_catalog_item import XYCatalogItem
-from common.utils.account.cookie_refresh import clear_cookie_refresh_snapshot
+from common.utils.account.cookie_refresh import (
+    cookie_dict_to_string,
+    extract_cookies_from_response,
+    merge_and_save_account_cookies,
+)
 from common.utils.xianyu.xianyu_utils import trans_cookies, generate_sign
 
 
@@ -154,31 +158,30 @@ class BaseShippingService:
             logger.error(f"【{self.account_id}】获取真实商品ID失败: {self._safe_str(e)}")
             return None
 
-    async def _update_account_cookies(self, new_cookies_str: str) -> bool:
-        """更新数据库中的Cookie
+    async def _update_account_cookies(self, new_cookies: Mapping[str, str]) -> bool:
+        """把响应 Set-Cookie 中提取到的 Cookie 字段增量合并写回数据库
+        
+        合并在数据库行锁保护下进行（统一入口 merge_and_save_account_cookies），
+        未涉及的字段保留数据库中的最新值，避免与其它路径的并发写回互相覆盖；
+        成功后把本地缓存同步为数据库合并结果。
         
         Args:
-            new_cookies_str: 新的Cookie字符串
+            new_cookies: 本次从响应中提取的 Cookie 字段
             
         Returns:
             是否更新成功
         """
         try:
-            stmt = select(XYAccount).where(XYAccount.id == self.account_pk)
-            result = await self.db_session.execute(stmt)
-            account = result.scalars().first()
-            if not account:
-                logger.warning(f"【{self.account_id}】未找到账号记录，无法更新数据库Cookie")
-                return False
-
-            account.cookie = new_cookies_str
-            account.metadata_json = clear_cookie_refresh_snapshot(account.metadata_json)
-            self.db_session.add(account)
-            await self.db_session.commit()
+            merged_cookies = await merge_and_save_account_cookies(
+                self.db_session,
+                self.account_id,
+                new_cookies,
+                account_pk=self.account_pk,
+            )
             
             # 更新本地缓存
-            self._cookies_str = new_cookies_str
-            self._cookies_dict = trans_cookies(new_cookies_str)
+            self._cookies_str = cookie_dict_to_string(merged_cookies)
+            self._cookies_dict = dict(merged_cookies)
             
             logger.debug(f"【{self.account_id}】已更新数据库中的Cookie")
             return True
@@ -208,22 +211,12 @@ class BaseShippingService:
         """
         try:
             if 'set-cookie' in response.headers:
-                new_cookies = {}
-                for cookie in response.headers.getall('set-cookie', []):
-                    if '=' in cookie:
-                        name, value = cookie.split(';')[0].split('=', 1)
-                        new_cookies[name.strip()] = value.strip()
+                # 只提交本次从 Set-Cookie 提取到的字段增量，由数据库在行锁保护下合并
+                new_cookies = extract_cookies_from_response(response)
                 
                 if new_cookies:
-                    # 合并新Cookie
-                    merged_cookies = self.cookies_dict.copy()
-                    merged_cookies.update(new_cookies)
-                    
-                    # 生成新的cookie字符串
-                    new_cookies_str = '; '.join([f"{k}={v}" for k, v in merged_cookies.items()])
-                    
-                    # 更新数据库
-                    await self._update_account_cookies(new_cookies_str)
+                    # 合并写回数据库（未涉及的字段保留数据库最新值）
+                    await self._update_account_cookies(new_cookies)
                     logger.debug("已更新Cookie到数据库")
                     
         except Exception as e:

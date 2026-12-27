@@ -89,8 +89,8 @@ export default function RegisterScreen() {
       Alert.alert('提示', '请输入密码');
       return;
     }
-    if (password.length < 6) {
-      Alert.alert('提示', '密码长度至少 6 位');
+    if (password.length < 8) {
+      Alert.alert('提示', '密码长度至少 8 位');
       return;
     }
     if (password !== confirmPassword) {
@@ -185,7 +185,7 @@ export default function RegisterScreen() {
             <Input
               value={password}
               onChangeText={setPassword}
-              placeholder="至少 6 位"
+              placeholder="至少 8 位"
               secureTextEntry={!showPassword}
               style={styles.passwordInput}
             />

@@ -54,19 +54,29 @@ def kill_by_port(port: int):
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
         for line in result.stdout.splitlines():
-            # 匹配 0.0.0.0:port 或 127.0.0.1:port 的LISTENING行
-            if f":{port}" in line and "LISTENING" in line:
-                parts = line.split()
-                pid_str = parts[-1].strip()
-                if pid_str.isdigit():
-                    pid = int(pid_str)
-                    # 避免杀掉自己
-                    if pid != os.getpid():
-                        subprocess.run(
-                            ["taskkill", "/F", "/PID", str(pid)],
-                            capture_output=True, timeout=5,
-                            creationflags=subprocess.CREATE_NO_WINDOW,
-                        )
+            # 典型格式（IPv4/IPv6）：
+            #   TCP    0.0.0.0:9000      0.0.0.0:0       LISTENING       1234
+            #   TCP    [::]:9000         [::]:0          LISTENING       1234
+            parts = line.split()
+            if len(parts) < 5 or parts[3].upper() != "LISTENING":
+                continue
+            local_addr = parts[1]
+            # 按最后一个冒号拆分端口，兼容 IPv6 方括号形式 [::]:9000
+            addr_parts = local_addr.rsplit(":", 1)
+            if len(addr_parts) != 2 or not addr_parts[1].isdigit():
+                continue
+            if int(addr_parts[1]) != int(port):
+                continue
+            pid_str = parts[-1].strip()
+            if pid_str.isdigit():
+                pid = int(pid_str)
+                # 避免杀掉自己
+                if pid != os.getpid():
+                    subprocess.run(
+                        ["taskkill", "/F", "/PID", str(pid)],
+                        capture_output=True, timeout=5,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
     except Exception:
         pass
 

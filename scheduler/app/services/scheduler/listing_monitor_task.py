@@ -44,7 +44,7 @@ from common.services.integrations.xianyu_mtop import fetch_proxy_from_api
 from common.services.integrations.xianyu_order_client import XianyuOrderClient
 from common.services.publish.xianyu_detail_client import XianyuItemDetailClient
 from common.services.integrations.xianyu_search_client import XianyuSearchClient, parse_search_item
-from common.utils.account.cookie_refresh import merge_cookies, update_account_cookies_in_db
+from common.utils.account.cookie_refresh import apply_cookie_updates_to_account
 from common.utils.temporal.time_utils import BEIJING_TZ, get_beijing_now_naive
 from common.db.query_conditions import not_deleted
 
@@ -297,10 +297,12 @@ class ListingMonitorTaskService:
             )
             return False
 
-        # 合并远程返回的 x5sec 等校验值并写库，供本次重试与后续任务复用
-        merged = merge_cookies(acc.cookie or "", cookies)
+        # 远程返回的 x5sec 等校验值在行锁保护下合并写回数据库，并以合并结果同步内存，
+        # 供本次重试与后续任务复用（不再用内存整串覆盖数据库）
+        merged, _cookie_saved = await apply_cookie_updates_to_account(
+            acc.account_id, acc.cookie or "", cookies, owner_id=acc.owner_id
+        )
         acc.cookie = merged
-        await update_account_cookies_in_db(acc.account_id, merged, owner_id=acc.owner_id)
         # 已过风控：解除该账号冷却，避免仍被冷却过滤挡住
         account_cooldown_manager.clear(acc.account_id)
         logger.info(f"【{self.task_name}】账号 {acc.account_id} 远程过风控成功，已更新Cookie并重试采集")

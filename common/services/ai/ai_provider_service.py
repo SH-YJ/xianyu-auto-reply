@@ -13,7 +13,13 @@ from typing import Any
 import httpx
 from loguru import logger
 
-from common.utils.net.shared_http import shared_httpx_client
+from common.utils.net.safe_http import (
+    TEXT_RESPONSE_MAX_BYTES,
+    pinned_httpx_client,
+    read_httpx_limited,
+    redact_url,
+    resolve_public_target,
+)
 
 
 DEFAULT_AI_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -239,10 +245,33 @@ def ensure_success_response(response: httpx.Response, provider_name: str) -> Non
     if 200 <= response.status_code < 300:
         return
     error_detail = extract_response_error(response)
+    # 日志中只记录去掉查询串的地址（部分中转网关把密钥放在 URL 查询参数上）
     logger.warning(
-        f"【AI接口】{provider_name} 调用失败 status={response.status_code} url={response.request.url} body={error_detail}"
+        f"【AI接口】{provider_name} 调用失败 status={response.status_code} "
+        f"url={redact_url(response.request.url)} body={error_detail}"
     )
     raise RuntimeError(f"{provider_name}返回HTTP {response.status_code}: {error_detail}")
+
+
+async def _request_ai_response(
+    client: httpx.AsyncClient,
+    method: str,
+    url: str,
+    **request_kwargs: Any,
+) -> httpx.Response:
+    """发送 AI 接口请求并受限读取响应体（文本/JSON 类上限），不跟随重定向。
+
+    收到 301/302/303/307/308 抛 ``UnsafeRedirectError``、响应体超限抛
+    ``ResponseTooLargeError``（均为 ValueError），由调用方按接口地址问题处理。
+    """
+    return await read_httpx_limited(
+        client,
+        method,
+        url,
+        max_bytes=TEXT_RESPONSE_MAX_BYTES,
+        label="AI接口地址",
+        **request_kwargs,
+    )
 
 
 def normalize_model_options(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -290,10 +319,15 @@ async def fetch_ai_model_list(provider_type: Any, base_url: Any, api_key: Any) -
     if provider == "dashscope_app":
         raise ValueError("DashScope应用API不支持自动获取模型列表，请手动填写模型名称")
 
-    async with shared_httpx_client() as client:
+    # 解析并固定到公网 IP，避免校验后再解析域名导致 DNS 重绑定
+    target = await resolve_public_target(settings["base_url"], "AI接口地址")
+
+    async with pinned_httpx_client(target, timeout=30.0) as client:
         if provider == "anthropic":
             url = build_anthropic_url(settings["base_url"], "/models")
-            response = await client.get(
+            response = await _request_ai_response(
+                client,
+                "GET",
                 url,
                 headers={
                     "x-api-key": key,
@@ -308,7 +342,8 @@ async def fetch_ai_model_list(provider_type: Any, base_url: Any, api_key: Any) -
 
         if provider == "gemini":
             url = build_gemini_url(settings["base_url"], "/models")
-            response = await client.get(url, params={"key": key})
+            # 密钥走请求头，不放进 URL 查询串（避免随完整 URL 进入日志）
+            response = await _request_ai_response(client, "GET", url, headers={"x-goog-api-key": key})
             ensure_success_response(response, get_ai_provider_name(provider, settings["base_url"]))
             result = response.json()
             data = result.get("models", []) if isinstance(result, dict) else []
@@ -322,7 +357,9 @@ async def fetch_ai_model_list(provider_type: Any, base_url: Any, api_key: Any) -
             return normalize_model_options(data if isinstance(data, list) else [])
 
         url = build_openai_url(settings["base_url"], "/models")
-        response = await client.get(url, headers={"Authorization": f"Bearer {key}"})
+        response = await _request_ai_response(
+            client, "GET", url, headers={"Authorization": f"Bearer {key}"}
+        )
         ensure_success_response(response, get_ai_provider_name(provider, settings["base_url"]))
         result = response.json()
         if isinstance(result, dict):
@@ -358,6 +395,18 @@ async def test_ai_connection(
     if not key:
         raise ValueError("未配置API Key，请先配置AI设置")
 
+    # 解析并固定到公网 IP，避免校验后再解析域名导致 DNS 重绑定
+    dashscope_url = ""
+    target = await resolve_public_target(settings["base_url"], "AI接口地址")
+    if provider == "dashscope_app":
+        base = settings["base_url"]
+        if "/apps/" not in base:
+            raise ValueError("DashScope应用API地址中未找到app_id")
+        app_id = base.split("/apps/", 1)[1].split("/", 1)[0]
+        dashscope_url = f"https://dashscope.aliyuncs.com/api/v1/apps/{app_id}/completion"
+        # 实际请求域名固定为官方 DashScope，连接同样固定到已校验 IP
+        target = await resolve_public_target(dashscope_url, "AI接口地址")
+
     max_tokens = 100
     temperature = 0.7
     messages = [
@@ -365,7 +414,7 @@ async def test_ai_connection(
         {"role": "user", "content": "你好，请回复'测试成功'"},
     ]
 
-    async with shared_httpx_client() as client:
+    async with pinned_httpx_client(target, timeout=30.0) as client:
         if provider == "anthropic":
             url = build_anthropic_url(settings["base_url"], "/messages")
             system_content = ""
@@ -385,7 +434,9 @@ async def test_ai_connection(
             }
             if system_content:
                 payload["system"] = system_content
-            response = await client.post(
+            response = await _request_ai_response(
+                client,
+                "POST",
                 url,
                 headers={
                     "x-api-key": key,
@@ -423,10 +474,12 @@ async def test_ai_connection(
             }
             if system_instruction:
                 payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
-            response = await client.post(
+            # 密钥走请求头，不放进 URL 查询串（避免随完整 URL 进入日志）
+            response = await _request_ai_response(
+                client,
+                "POST",
                 url,
-                params={"key": key},
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "x-goog-api-key": key},
                 json=payload,
             )
             ensure_success_response(response, get_ai_provider_name(provider, settings["base_url"], model))
@@ -437,11 +490,7 @@ async def test_ai_connection(
                 raise RuntimeError(f"Gemini响应格式错误: {str(result)[:500]}") from exc
 
         if provider == "dashscope_app":
-            base = settings["base_url"]
-            if "/apps/" not in base:
-                raise ValueError("DashScope应用API地址中未找到app_id")
-            app_id = base.split("/apps/", 1)[1].split("/", 1)[0]
-            url = f"https://dashscope.aliyuncs.com/api/v1/apps/{app_id}/completion"
+            url = dashscope_url
             system_content = ""
             user_content = ""
             for msg in messages:
@@ -455,7 +504,9 @@ async def test_ai_connection(
                 prompt = user_content
             else:
                 prompt = "\n".join([f"{msg['role']}: {msg['content']}" for msg in messages])
-            response = await client.post(
+            response = await _request_ai_response(
+                client,
+                "POST",
                 url,
                 headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
                 json={
@@ -474,7 +525,9 @@ async def test_ai_connection(
         url = build_openai_url(settings["base_url"], "/chat/completions")
         # 优先使用字符串 content（兼容性最广），失败后回退到数组形式（兼容omni等多模态模型）
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
-        response = await client.post(
+        response = await _request_ai_response(
+            client,
+            "POST",
             url,
             headers=headers,
             json={
@@ -494,7 +547,9 @@ async def test_ai_connection(
                     converted_messages.append({**msg, "content": [{"type": "text", "text": content}]})
                 else:
                     converted_messages.append(msg)
-            response = await client.post(
+            response = await _request_ai_response(
+                client,
+                "POST",
                 url,
                 headers=headers,
                 json={

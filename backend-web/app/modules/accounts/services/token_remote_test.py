@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+from urllib.parse import urlparse, urlunparse
+
 from loguru import logger
 
 from common.models.user import User
@@ -43,12 +45,18 @@ async def test_token_remote_settings(
     if error_message:
         return ApiResponse(success=False, code=40001, message=error_message)
 
+    # 日志脱敏：去掉 query/fragment，避免 URL 查询串中携带的凭据落入日志
+    parsed_url = urlparse(payload.remote_url)
+    safe_remote_url = urlunparse(
+        (parsed_url.scheme, parsed_url.netloc, parsed_url.path, "", "", "")
+    )
+
     logger.info(
-        "远程Token接口测试开始：owner_id={} scene={} method=POST url={} headers={} body={}",
+        "远程Token接口测试开始：owner_id={} scene={} method=POST url={} secret_key_len={} body={}",
         current_user.id,
         scene,
-        payload.remote_url,
-        {"X-API-Key": payload.remote_secret_key},
+        safe_remote_url,
+        len(payload.remote_secret_key),
         {"type": "xianyu_token", "data": {"cookies": ""}},
     )
     try:
@@ -60,7 +68,7 @@ async def test_token_remote_settings(
     except Exception as exc:  # noqa: BLE001 - 测试入口须将远程异常记录并返回统一中文提示。
         logger.opt(exception=exc).error(
             "远程Token接口测试异常：owner_id={} scene={} method=POST url={} exception={}: {}",
-            current_user.id, scene, payload.remote_url, type(exc).__name__, exc,
+            current_user.id, scene, safe_remote_url, type(exc).__name__, exc,
         )
         await record_remote_token_risk_log(
             account_identifier=f"{scene}远程接口测试",
@@ -83,8 +91,8 @@ async def test_token_remote_settings(
         and result.response_json.get("success") is False
     )
     logger.info(
-        "远程Token接口测试结果：owner_id={} scene={} result={}",
-        current_user.id, scene, result,
+        "远程Token接口测试结果：owner_id={} scene={} success={} status_code={} duration_seconds={}",
+        current_user.id, scene, result.success, result.status_code, result.duration_seconds,
     )
     await record_remote_token_risk_log(
         account_identifier=f"{scene}远程接口测试",

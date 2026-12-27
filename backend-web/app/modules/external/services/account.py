@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.models.user import User, UserStatus
 from common.models.xy_account import XYAccount
+from common.services.users.secret_key_lookup import get_user_by_secret_key
 
 
 class ExternalAccountAccessError(RuntimeError):
@@ -55,22 +56,14 @@ class ExternalAccountService:
         Returns:
             秘钥不存在时返回 None，否则返回用户 ID。
         """
-        user = (
-            await self.session.execute(
-                select(User).where(User.secret_key == secret_key.strip()).limit(1)
-            )
-        ).scalar_one_or_none()
-        if user is None or user.status == UserStatus.DELETED:
+        user = await get_user_by_secret_key(self.session, secret_key)
+        if user is None or user.status != UserStatus.ACTIVE:
             return None
         return user.id
 
     async def get_user_by_secret(self, secret_key: str) -> User | None:
         """根据分销秘钥获取用户对象，未找到时返回 ``None``。"""
-        return (
-            await self.session.execute(
-                select(User).where(User.secret_key == secret_key.strip()).limit(1)
-            )
-        ).scalar_one_or_none()
+        return await get_user_by_secret_key(self.session, secret_key)
 
     async def list_accounts_by_secret(self, secret_key: str) -> list[dict[str, Any]] | None:
         """

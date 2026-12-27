@@ -14,6 +14,7 @@ from typing import Any, Dict, List, Optional
 import aiohttp
 from loguru import logger
 
+from common.utils.account.proxy import get_account_proxy_route
 from common.utils.xianyu.xianyu_official_accounts import ensure_xianyu_message_recipient
 from common.utils.xianyu.xianyu_utils import generate_device_id, generate_mid, generate_uuid, trans_cookies
 from .im_token import (
@@ -114,7 +115,10 @@ class GoofishImClient(ImTokenMixin, ImTransportMixin):
                 "Accept-Encoding": "gzip, deflate, br, zstd",
                 "Accept-Language": "zh-CN,zh;q=0.9",
             }
-            self._session = aiohttp.ClientSession()
+            # 账号配置了代理时走代理，与 WebSocket 服务维护的长连接保持同一出口 IP
+            # （socks 代理由会话 connector 承担，HTTP 代理走 ws_connect 的 proxy 参数）
+            proxy_route = await get_account_proxy_route(self.account_id)
+            self._session = aiohttp.ClientSession(connector=proxy_route.connector)
             # 超时策略（应对 wss:// 网络抖动）：
             # - total=None:      WebSocket 是长连接，原 total=30 会强制 30 秒后断开整个会话
             # - connect=30:      TCP + SSL/TLS 握手 + 连接池等待的超时（关键！wss 的 TLS 握手由此覆盖）
@@ -124,6 +128,7 @@ class GoofishImClient(ImTokenMixin, ImTransportMixin):
             self._ws = await self._session.ws_connect(
                 WS_URL,
                 headers=headers,
+                proxy=proxy_route.request_proxy,
                 heartbeat=30,
                 timeout=aiohttp.ClientTimeout(
                     total=None,

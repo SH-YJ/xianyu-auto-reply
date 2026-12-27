@@ -23,6 +23,8 @@ class Token(BaseModel):
 class TokenPayload(BaseModel):
     sub: Optional[str] = None
     exp: Optional[int] = None
+    type: Optional[str] = None
+    ver: Optional[int] = None
 
     model_config = ConfigDict(extra="allow")
 

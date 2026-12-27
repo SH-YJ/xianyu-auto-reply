@@ -120,8 +120,8 @@ export function Register() {
       form.setFieldError('password', '请先输入密码')
       return
     }
-    if (password.length < 6) {
-      form.setFieldError('password', '密码长度至少6位')
+    if (password.length < 8) {
+      form.setFieldError('password', '密码长度至少8位')
       return
     }
     if (!confirmPassword) {
@@ -271,14 +271,14 @@ export function Register() {
               required
               rules={[
                 { required: true, message: '请输入密码' },
-                { min: 6, message: '密码长度至少6位' },
+                { min: 8, message: '密码长度至少8位' },
               ]}
             >
               <Input.Password
                 prefix={<Lock className="w-4 h-4" />}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="至少6位字符"
+                placeholder="至少8位，不能为纯数字或常见弱口令"
                 visible={showPassword} onVisibleChange={setShowPassword} />
             </Form.Item>
 

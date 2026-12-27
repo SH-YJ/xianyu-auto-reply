@@ -27,6 +27,7 @@ import { passwordLogin, checkPasswordLoginStatus, cancelPasswordLogin } from '@/
 import FieldHint from '@/components/common/form/FieldHint'
 import { Modal } from '@/components/common/feedback/Modal'
 import { useUIStore } from '@/store/uiStore'
+import { useAuthStore } from '@/store/authStore'
 
 type PwdStatus = 'idle' | 'processing' | 'verification_required' | 'success' | 'failed'
 
@@ -51,6 +52,13 @@ export function PasswordLoginModal({ open = true, onClose, onCreated }: Props) {
   const [pwdScreenshotPath, setPwdScreenshotPath] = useState('')
   // 协议登录触发人脸时的人脸二维码(base64 data-url)
   const [pwdFaceQrUrl, setPwdFaceQrUrl] = useState('')
+  // 静态人脸目录受鉴权保护，<img> 无法携带请求头，需通过 token 查询参数鉴权
+  const pwdScreenshotSrc =
+    pwdScreenshotPath &&
+    pwdScreenshotPath.startsWith('/static/uploads/face/') &&
+    !pwdScreenshotPath.includes('token=')
+      ? `${pwdScreenshotPath}${pwdScreenshotPath.includes('?') ? '&' : '?'}token=${encodeURIComponent(useAuthStore.getState().token || '')}`
+      : pwdScreenshotPath
   const pwdCheckIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const pwdSuccessCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const pwdLoginClosedRef = useRef(false)
@@ -297,7 +305,7 @@ export function PasswordLoginModal({ open = true, onClose, onCreated }: Props) {
             ) : (
               <>
                 {pwdScreenshotPath && (
-                  <img src={pwdScreenshotPath} alt="验证截图" className="mt-3 max-w-full rounded-lg border" />
+                  <img src={pwdScreenshotSrc} alt="验证截图" className="mt-3 max-w-full rounded-lg border" />
                 )}
                 {pwdVerificationUrl && (
                   <a href={pwdVerificationUrl} target="_blank" rel="noopener noreferrer" className="mt-3 text-blue-600 hover:underline text-sm">

@@ -46,6 +46,7 @@ from common.services.accounts.order_account_loader import (
     load_xy_accounts_by_ids,
 )
 from common.services.integrations.xianyu_order_client import XianyuOrderClient
+from common.utils.account.cookie_refresh import save_account_cookies_delta
 from common.utils.temporal.time_utils import get_beijing_now_naive
 
 
@@ -450,8 +451,9 @@ class AutoOrderTaskService:
         """
         client = XianyuOrderClient(account.account_id, account.cookie, owner_id=account.owner_id)
         result = await client.place_order(item_id)
-        # 令牌可能已刷新：回写内存账号Cookie，供同账号后续商品复用
-        account.cookie = client.cookies_str
+        # 令牌可能已刷新：只把变化的 Cookie 字段合并写回数据库，内存账号对象同步且不标记为脏，
+        # 供同账号后续商品复用，本次会话提交时不会整串覆盖数据库
+        await save_account_cookies_delta(account, client.cookies_str)
 
         status = result.get("status")
         reason = result.get("error")

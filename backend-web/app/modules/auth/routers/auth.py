@@ -7,7 +7,10 @@
 3. 用户注册
 4. 用户登出
 """
+import asyncio
+
 from fastapi import APIRouter, Depends, HTTPException, Request, status
+from loguru import logger
 from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -18,7 +21,7 @@ from common.models.user import User, UserStatus
 from common.schemas.auth import LoginRequest, LoginResponse, VerifyResponse
 from common.schemas.common import ApiResponse
 from common.schemas.user import UserCreate, UserPublic
-from app.modules.auth.services.auth import AuthService
+from app.modules.auth.services.auth import AuthService, clear_login_lock
 from app.modules.system.services.system_setting import SystemSettingService
 from app.modules.auth.services.user import UserService
 from common.services.rbac.service import (
@@ -33,12 +36,20 @@ from app.modules.auth.services.user_login_log import (
     UserLoginLogService,
 )
 from common.utils.net.http_utils import get_client_ip
+from common.utils.crypto.security import token_version_matches, validate_password_strength
+from common.services.system.redis_rate_limit_service import check_sliding_window_limit
 
 router = APIRouter(tags=["auth"])
 
 # 系统设置里的开关统一存成字符串（"true"/"false"/"1"/"0"），
 # 缺省（None 或空串）一律按关闭处理，与前端 ToggleSetting 的默认值保持一致
 _TRUE_SETTING_VALUES = {"true", "1", "yes", "on"}
+
+# 账号不存在/密码错误统一返回的通用文案集合，避免登录接口泄露账号是否存在
+_GENERIC_LOGIN_MESSAGES = {"用户名或密码错误", "邮箱或密码错误"}
+_LOGIN_LOCKED_MESSAGE = "登录失败次数过多，请稍后再试"
+# 限流服务（Redis）不可用时的通用提示，不暴露基础设施细节
+_SERVICE_UNAVAILABLE_MESSAGE = "服务暂时不可用，请稍后再试"
 
 
 def _is_setting_enabled(value: object) -> bool:
@@ -100,6 +111,22 @@ async def login_user(
     captcha_enabled_str = all_settings.get("login_captcha_enabled")
     captcha_enabled = captcha_enabled_str in (None, "true", "1")  # 默认开启
 
+    # IP 维度滑动窗口限流（防单 IP 高频撞库）。限流服务（Redis）异常时 fail-closed 拒绝登录，
+    # 与验证码发送、公开状态接口的策略保持一致；被限流的请求不写登录日志，
+    # 避免高频刷接口时把登录日志表刷满。
+    try:
+        rate_limit = await check_sliding_window_limit(
+            "auth:login:ip",
+            client_ip or "unknown",
+            window_seconds=60,
+            max_requests=30,
+        )
+    except Exception as exc:  # noqa: BLE001 - 限流服务异常时拒绝请求，不向上暴露异常细节
+        logger.error(f"登录 IP 限流检查失败，拒绝本次登录请求: {exc}")
+        return LoginResponse(success=False, message=_SERVICE_UNAVAILABLE_MESSAGE)
+    if not rate_limit.allowed:
+        return LoginResponse(success=False, message=_LOGIN_LOCKED_MESSAGE)
+
     # 账号密码登录和邮箱密码登录需要验证滑动验证码
     if payload.username and payload.password:
         # 账号密码登录 - 需要滑动验证（如果开启）
@@ -138,15 +165,19 @@ async def login_user(
         user_service = UserService(session)
         user = await user_service.get_by_email(payload.email)
         if not user:
-            return await fail_login("该邮箱未注册")
+            return await fail_login("验证码错误或邮箱不可用")
     else:
         return await fail_login("请提供有效的登录信息")
 
     if not user:
-        return await fail_login(error_message or "登录失败")
+        # 账号不存在与密码错误统一为通用文案；仅保留锁定/限流与前置校验提示
+        if not error_message or error_message in _GENERIC_LOGIN_MESSAGES:
+            error_message = "用户名或密码错误"
+        return await fail_login(error_message)
 
     if user.status != UserStatus.ACTIVE:
-        return await fail_login("账号已禁用，请联系管理员")
+        # 不泄露账号禁用状态，与凭证错误保持同一文案
+        return await fail_login("用户名或密码错误")
 
     # RBAC：回填超管身份（依据角色绑定），供 is_admin 返回与权限解析使用
     await load_user_admin_context(session, user)
@@ -192,12 +223,20 @@ async def verify_token(
     except ValueError:
         return VerifyResponse(authenticated=False)
 
+    # 刷新令牌不能当作访问令牌验证通过
+    if payload.get("type") == "refresh":
+        return VerifyResponse(authenticated=False)
+
     sub = payload.get("sub")
     if not sub:
         return VerifyResponse(authenticated=False)
 
     user = await session.get(User, int(sub))
     if not user or user.status != UserStatus.ACTIVE:
+        return VerifyResponse(authenticated=False)
+
+    # 令牌版本校验：登出/改密后旧令牌立即失效；缺少 ver 声明的旧令牌一律无效
+    if not token_version_matches(payload.get("ver"), user.token_version):
         return VerifyResponse(authenticated=False)
 
     # RBAC：回填超管身份，随 verify 返回权限点，前端路由守卫每次挂载刷新权限
@@ -218,7 +257,37 @@ async def verify_token(
 
 
 @router.post("/logout", response_model=ApiResponse)
-async def logout_user() -> ApiResponse:
+async def logout_user(
+    request: Request,
+    session: AsyncSession = Depends(deps.get_db_session),
+) -> ApiResponse:
+    """退出登录：递增令牌版本号，使当前用户已签发的令牌立即失效。
+
+    不强制依赖鉴权，避免过期令牌无法登出；任何异常都不阻断登出响应。
+    """
+    auth_header = request.headers.get("Authorization")
+    if not auth_header or not auth_header.startswith("Bearer "):
+        return ApiResponse(success=True, message="已退出登录")
+
+    token = auth_header.split(" ", 1)[1]
+    try:
+        # 允许过期令牌：已过期的访问令牌也要能登出撤销（仍会校验签名）
+        payload = decode_token(token, verify_exp=False)
+        sub = payload.get("sub")
+        if sub:
+            user = await session.get(User, int(sub))
+            # 仅当令牌版本与用户当前版本一致（且带 ver 声明）时才递增，避免旧令牌反复登出造成无效写库
+            if user and token_version_matches(payload.get("ver"), user.token_version):
+                user.token_version = int(user.token_version or 0) + 1
+                await session.commit()
+    except Exception as e:  # noqa: BLE001 - 登出必须尽力而为，不向客户端报错
+        from loguru import logger
+
+        logger.warning(f"退出登录时使令牌失效失败: {e}")
+        try:
+            await session.rollback()
+        except Exception:  # noqa: BLE001
+            pass
     return ApiResponse(success=True, message="已退出登录")
 
 
@@ -251,6 +320,10 @@ async def refresh_token(
     if not user or user.status != UserStatus.ACTIVE:
         return LoginResponse(success=False, message="用户不存在或已被禁用")
 
+    # 令牌版本校验：登出/改密后旧刷新令牌立即失效；缺少 ver 声明的旧令牌一律无效
+    if not token_version_matches(payload.get("ver"), user.token_version):
+        return LoginResponse(success=False, message="刷新令牌已失效")
+
     # RBAC：回填超管身份后再签发/返回
     await load_user_admin_context(session, user)
 
@@ -278,7 +351,7 @@ async def check_default_password(
     检查管理员密码是否为默认值（admin123）
     仅管理员可调用，返回 data.is_default 表示是否为默认密码
     """
-    is_default = auth_service._verify_user_password(current_user, "admin123")
+    is_default = await auth_service.verify_user_password(current_user, "admin123")
     return ApiResponse(
         success=True,
         message="检查完成",
@@ -334,23 +407,31 @@ async def reset_password(
 
     业务错误统一以 HTTP 200 + success=False 返回，由前端展示具体消息。
     """
-    # 先校验新密码长度，避免在密码不合规时提前消费掉验证码
-    if len(payload.new_password) < 6:
-        return ApiResponse(success=False, message="新密码长度不能少于6位")
+    # 先查用户并校验新密码强度，通过后才消费验证码：
+    # 密码不合规时不会白白作废用户已收到的验证码
+    user_service = UserService(session)
+    user = await user_service.get_by_email(payload.email)
+    password_error = validate_password_strength(
+        payload.new_password,
+        username=(user.username if user else ""),
+        email=payload.email,
+    )
+    if password_error:
+        return ApiResponse(success=False, message=password_error)
 
-    # 验证邮箱验证码（校验成功后会消费该验证码）
+    # 验证邮箱验证码（校验成功后会消费该验证码）。邮箱未注册时同样先走验证码校验，
+    # 响应与「验证码错误」保持一致，不泄露账号是否存在
     code_valid, code_msg = check_email_code(payload.email, payload.verification_code, "reset_password")
     if not code_valid:
         return ApiResponse(success=False, message=code_msg)
-
-    # 查找用户
-    user_service = UserService(session)
-    user = await user_service.get_by_email(payload.email)
     if not user:
-        return ApiResponse(success=False, message="该邮箱未注册")
+        return ApiResponse(success=False, message="验证码错误或已失效")
 
-    # 更新密码（直接操作 ORM 对象后 commit）
-    user.password_hash = get_password_hash(payload.new_password)
+    # 更新密码（直接操作 ORM 对象后 commit），使已签发的旧令牌立即失效，
+    # 并清除登录锁定状态与失败计数（身份已通过邮箱验证）
+    user.password_hash = await asyncio.to_thread(get_password_hash, payload.new_password)
+    user.token_version = int(user.token_version or 0) + 1
+    clear_login_lock(user)
     await session.commit()
 
     return ApiResponse(success=True, message="密码重置成功")

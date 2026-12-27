@@ -27,7 +27,11 @@ from common.db.session import async_session_maker
 from common.models.scheduled_api_cookie_renew_log import ScheduledApiCookieRenewLog
 from common.models.xy_account import XYAccount
 from common.services.accounts.cookie_renew_api_service import cookie_renew_api_service
-from common.utils.account.cookie_refresh import clear_cookie_refresh_snapshot
+from common.utils.account.cookie_refresh import (
+    clear_cookie_refresh_snapshot,
+    diff_cookie_strings,
+    merge_and_save_account_cookies,
+)
 from common.utils.temporal.time_utils import get_beijing_now_naive
 
 
@@ -254,7 +258,18 @@ class ApiCookieRenewTaskService:
             and renew_result.new_cookies_str
             and renew_result.new_cookies_str != cookies_str
         ):
-            account.cookie = renew_result.new_cookies_str
+            # 只把续期实际变化（含被移除）的 Cookie 字段在行锁保护下合并写回，
+            # 未涉及的字段保留数据库最新值；合并在本会话事务内完成，随下面的提交一并落库
+            changed_cookies, deleted_cookie_keys = diff_cookie_strings(
+                cookies_str, renew_result.new_cookies_str
+            )
+            await merge_and_save_account_cookies(
+                session,
+                account_id,
+                changed_cookies,
+                delete_keys=deleted_cookie_keys,
+                commit=False,
+            )
             # 清理浏览器 cookie 快照，避免 cookies_refresh_task 下次基于过期快照做差异检测
             account.metadata_json = clear_cookie_refresh_snapshot(account.metadata_json)
             account.last_refresh_at = get_beijing_now_naive()

@@ -5,10 +5,8 @@
 """
 from __future__ import annotations
 
-import asyncio
 import base64
 import binascii
-import ipaddress
 import json
 import time
 import uuid
@@ -17,6 +15,7 @@ from typing import Any
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 import aiohttp
+from common.utils.net.safe_http import resolve_public_target
 from common.utils.xianyu.xianyu_utils import generate_mid, generate_uuid
 
 LOCATION_PROTOCOL_VERSION = "xianyu-location-envelope-v1"
@@ -78,9 +77,12 @@ async def fetch_remote_location_message(
     clean_secret = str(secret_key or "").strip()
     try:
         parsed = urlsplit(clean_url)
+        # 端口约束在模块内单独校验（resolve_public_target 仅校验公网地址）
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        addresses = await _resolve_public_addresses(parsed.hostname or "", port)
-        target_url, host_header = _url_for_address(parsed, addresses[0], port)
+        if port not in ALLOWED_PORTS:
+            raise ValueError("远程URL仅允许使用 80 或 443 端口")
+        target = await resolve_public_target(clean_url, "远程位置消息接口")
+        target_url, host_header = _url_for_address(parsed, target.address, port)
     except Exception as exc:  # noqa: BLE001
         raise RemoteLocationMessageError(
             f"无法连接远程位置消息接口: {type(exc).__name__}: {_redact_secret(str(exc), clean_secret)}"
@@ -200,33 +202,29 @@ def validate_remote_location_settings(url: str, secret_key: str) -> None:
 
 
 async def _resolve_public_addresses(host: str, port: int) -> tuple[str, ...]:
-    """解析主机并拒绝非公网地址，降低 SSRF 风险。"""
-    try:
-        infos = await asyncio.get_running_loop().getaddrinfo(
-            host,
-            port,
-            type=__import__("socket").SOCK_STREAM,
-            proto=__import__("socket").IPPROTO_TCP,
-        )
-    except Exception as exc:  # noqa: BLE001
-        raise ValueError("远程URL主机名解析失败") from exc
+    """解析主机并拒绝非公网地址，降低 SSRF 风险。
 
-    addresses: list[str] = []
-    for info in infos:
-        sockaddr = info[4]
-        address = str(sockaddr[0])
-        try:
-            parsed = ipaddress.ip_address(address)
-        except ValueError as exc:
+    复用 safe_http 的固定 IP 校验体系（含 IPv4-mapped IPv6 显式网段表、
+    数字型模糊主机拒绝与 SAFE_HTTP_ALLOWED_CIDRS 放行）；本函数保留供
+    兼容旧调用与测试使用。
+    """
+    if not host:
+        raise ValueError("远程URL缺少主机名")
+    # host 可能是 IP 字面量（含 IPv6 方括号写法）；端口约束由调用方校验
+    scheme = "https" if port == 443 else "http"
+    literal = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    url = f"{scheme}://{literal}:{port}/"
+    try:
+        target = await resolve_public_target(url, "远程位置消息接口")
+    except ValueError as exc:
+        # 保持与旧实现一致的中文错误文案
+        message = str(exc)
+        if "无法解析" in message or "域名无法解析" in message:
+            raise ValueError("远程URL主机名解析失败") from exc
+        if "解析结果" in message:
             raise ValueError("远程URL解析出了无效IP地址") from exc
-        # is_global 会同时排除回环、内网、链路本地、共享地址和保留地址。
-        if not parsed.is_global:
-            raise ValueError("远程URL解析到内网或回环地址，已拒绝连接")
-        if address not in addresses:
-            addresses.append(address)
-    if not addresses:
-        raise ValueError("远程URL未解析到可用地址")
-    return tuple(addresses)
+        raise
+    return target.addresses
 
 
 def _url_for_address(parsed: SplitResult, address: str, port: int) -> tuple[str, str]:
@@ -300,9 +298,11 @@ async def test_remote_location_message_interface(
     clean_secret = str(secret_key).strip()
     parsed = urlsplit(clean_url)
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if port not in ALLOWED_PORTS:
+        return RemoteLocationMessageTestResult(False, "远程URL仅允许使用 80 或 443 端口")
     started = time.perf_counter()
     try:
-        addresses = await _resolve_public_addresses(parsed.hostname or "", port)
+        target = await resolve_public_target(clean_url, "远程位置消息接口")
         mid = f"location-test-{uuid.uuid4().hex}"
         message_uuid = str(uuid.uuid4())
         payload: dict[str, Any] = {
@@ -322,7 +322,7 @@ async def test_remote_location_message_interface(
                 },
             },
         }
-        target_url, host_header = _url_for_address(parsed, addresses[0], port)
+        target_url, host_header = _url_for_address(parsed, target.address, port)
         headers = {
             "X-API-Key": clean_secret,
             "Content-Type": "application/json",

@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'react'
 import { Tag } from '@/components/common/display/Tag'
 import { Checkbox } from '@/components/common/form/Checkbox'
 import { Button } from '@/components/common/form/Button'
@@ -177,6 +177,9 @@ export function Orders() {
   })
   const [columnSettingsOpen, setColumnSettingsOpen] = useState(false)
 
+  // 列表请求序号：过期响应不覆盖最新列表、不提前复位 loading
+  const ordersRequestSeqRef = useRef(0)
+
   const loadOrders = async (
     page: number = currentPage,
     size: number = pageSize,
@@ -185,20 +188,25 @@ export function Orders() {
     status: string = selectedStatus,
   ) => {
     if (!_hasHydrated || !isAuthenticated || !token) return
+    const seq = ++ordersRequestSeqRef.current
     try {
       setOrdersLoading(true)
       setSelectedOrderIds(new Set())
       const result = await getOrders(account || undefined, status || undefined, page, size, currentFilters)
+      if (seq !== ordersRequestSeqRef.current) return
       if (result.success) {
         setOrders(result.data || [])
         setTotal(result.total || 0)
         setCurrentPage(page)
       }
     } catch {
+      if (seq !== ordersRequestSeqRef.current) return
       addToast({ type: 'error', message: '加载订单列表失败' })
     } finally {
-      setOrdersLoading(false)
-      setLoading(false)
+      if (seq === ordersRequestSeqRef.current) {
+        setOrdersLoading(false)
+        setLoading(false)
+      }
     }
   }
 
@@ -986,7 +994,7 @@ export function Orders() {
                 />
               </Form.Item>
                             <Form.Item
-                label="已评价" className="w-[130px] shrink-0">
+                label="已评价" className="w-full">
                 <Select
                   value={filters.is_rated === null ? '' : String(filters.is_rated)}
                   onChange={(value) => handleFilterChange('is_rated', value === '' ? null : value === 'true')}

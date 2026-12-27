@@ -402,7 +402,8 @@ async def get_card_items(
     card_service: CardService = Depends(get_card_service),
 ):
     """获取卡券关联的商品ID列表"""
-    item_ids = await card_service.get_card_item_ids(card_id)
+    user_id, _ = resolve_owner_scope(current_user)
+    item_ids = await card_service.get_card_item_ids(card_id, user_id)
     return ApiResponse(success=True, data={"item_ids": item_ids})
 
 
@@ -414,10 +415,11 @@ async def update_card_items(
     card_service: CardService = Depends(get_card_service),
 ):
     """更新卡券关联的商品列表（先删旧关联再插新关联）"""
+    user_id, _ = resolve_owner_scope(current_user)
     try:
         result = await card_service.update_card_item_relations(
             card_id=card_id,
-            user_id=current_user.id,
+            user_id=user_id,
             item_ids=request.item_ids,
         )
     except ValueError as e:
@@ -442,11 +444,15 @@ async def batch_bind_cards(
     if not request.item_ids:
         return ApiResponse(success=False, message="请至少选择一个商品")
 
-    result = await card_service.batch_bind_cards_to_items(
-        user_id=current_user.id,
-        card_ids=request.card_ids,
-        item_ids=request.item_ids,
-    )
+    user_id, _ = resolve_owner_scope(current_user)
+    try:
+        result = await card_service.batch_bind_cards_to_items(
+            user_id=user_id,
+            card_ids=request.card_ids,
+            item_ids=request.item_ids,
+        )
+    except ValueError as e:
+        return ApiResponse(success=False, message=str(e))
 
     return ApiResponse(
         success=True,
@@ -517,7 +523,8 @@ async def delete_card_item_relation(
     card_service: CardService = Depends(get_card_service),
 ):
     """删除指定卡券与指定商品的关联关系"""
-    success = await card_service.delete_card_item_relation(card_id, item_id)
+    user_id, _ = resolve_owner_scope(current_user)
+    success = await card_service.delete_card_item_relation(card_id, item_id, user_id)
     if success:
         return ApiResponse(success=True, message="已删除关联关系")
     return ApiResponse(success=False, message="未找到该关联关系")
@@ -536,10 +543,11 @@ async def update_item_cards(
         {"card_id": item.card_id, "source": item.source, "dock_record_id": item.dock_record_id}
         for item in request.card_items
     ]
+    user_id, _ = resolve_owner_scope(current_user)
     try:
         result = await card_service.update_item_card_relations(
             item_id=item_id,
-            user_id=current_user.id,
+            user_id=user_id,
             card_relations=card_relations,
         )
     except ValueError as e:
@@ -562,7 +570,8 @@ async def batch_clear_item_relations(
     if not request.item_ids:
         return ApiResponse(success=False, message="请至少选择一个商品")
 
-    removed = await card_service.batch_clear_item_relations(request.item_ids)
+    user_id, _ = resolve_owner_scope(current_user)
+    removed = await card_service.batch_clear_item_relations(request.item_ids, user_id)
     return ApiResponse(
         success=True,
         message=f"已清空 {len(request.item_ids)} 个商品的卡券关联（共删除 {removed} 条关联记录）",

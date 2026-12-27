@@ -37,6 +37,7 @@ from common.services.publish.xianyu_publish_service import (
     publish_personal_single_item,
     publish_single_item,
 )
+from common.utils.account.cookie_refresh import save_account_cookies_delta
 from common.utils.xianyu.xianyu_utils import canonical_goofish_item_url
 
 
@@ -302,7 +303,8 @@ class PublishExecutorService:
             try:
                 capability = await resolve_publish_capability(account, cookie=cookies_str)
                 cookies_str = capability.get("cookies_str") or cookies_str
-                account.cookie = cookies_str
+                # 检测期间令牌可能已刷新：只把变化的字段合并写回数据库，内存账号对象同步且不标记为脏
+                await save_account_cookies_delta(account, cookies_str)
                 # 鱼小铺账号必须走鱼小铺接口：判定不可信时跳过该账号，不允许回落个人版发布
                 capability = ensure_publish_capability_reliable(capability)
             except Exception as capability_exc:
@@ -415,7 +417,8 @@ class PublishExecutorService:
                             static_root=STATIC_ROOT,
                         )
                     cookies_str = result.get("cookies_str") or cookies_str
-                    account.cookie = cookies_str
+                    # 接口可能刷新令牌：只把变化的字段合并写回数据库，内存账号对象同步且不标记为脏
+                    await save_account_cookies_delta(account, cookies_str)
 
                     if result.get("success"):
                         success_count += 1
@@ -445,7 +448,7 @@ class PublishExecutorService:
             if account_success_count > 0 and account is not None:
                 try:
                     # 接口调用可能刷新令牌，使用最新 Cookie 执行发布后的商品同步。
-                    account.cookie = cookies_str
+                    await save_account_cookies_delta(account, cookies_str)
                     await PublishBatchStatusService.mark_account_sync_running(
                         batch_id=batch_id,
                         account_id=account_id,

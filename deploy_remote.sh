@@ -40,7 +40,8 @@ else
 fi
 
 export COMPOSE_PROJECT_NAME=xianyu-auto-reply
-DC_CMD="$DC -f $COMPOSE_FILE --env-file $ENV_FILE"
+read -r -a DC_BIN <<< "$DC"
+DC_CMD=("${DC_BIN[@]}" -f "$COMPOSE_FILE" --env-file "$ENV_FILE")
 
 echo -e "${CYAN}[信息] Docker: $(docker --version)${NC}"
 echo -e "${CYAN}[信息] Compose: $DC${NC}"
@@ -50,7 +51,8 @@ echo ""
 # ========== 生成 .env.remote 配置文件 ==========
 if [ ! -f "$ENV_FILE" ]; then
     echo -e "${YELLOW}[提示] 首次部署，生成默认配置文件 .env.remote${NC}"
-    cat > "$ENV_FILE" << 'ENVEOF'
+    # .env.remote 含数据库/Redis 密码与加密主密钥，写入前收紧 umask
+    ( umask 077; cat > "$ENV_FILE" << 'ENVEOF'
 # ==========================================
 # 闲鱼自动回复系统 - 远程 MySQL / Redis 环境变量配置
 # ==========================================
@@ -63,13 +65,17 @@ MYSQL_HOST=192.168.88.88
 MYSQL_PORT=3306
 MYSQL_DATABASE=xianyu_data
 MYSQL_USER=xianyu
-MYSQL_PASSWORD=xianyu@2026
+# 请填写远程 MySQL 的 xianyu 账号密码（不要使用弱口令）
+MYSQL_PASSWORD=
 
 # ========== 敏感字段加密主密钥 ==========
-# 加密数据库中的闲鱼 Cookie / 登录密码 / 代理密码 / 分销秘钥；留空则不加密（明文存储）
+# 加密数据库中的闲鱼 Cookie / 登录密码 / 代理密码 / 分销秘钥；留空则首次启动时交互询问生成
 # 生成：python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 # 注意：更换或丢失密钥会导致已加密凭证无法解密（需逐个重新登录闲鱼账号），务必备份本文件
 SECRET_ENCRYPTION_KEY=
+
+# 默认管理员初始密码（仅数据库首次创建 admin 时生效；留空则部署时自动生成随机值）
+ADMIN_INITIAL_PASSWORD=
 
 # 数据库连接池配置（三个服务峰值合计 2640）
 # 远程 MySQL 的 max_connections 必须大于该合计值并预留管理连接，建议不低于 4000
@@ -89,9 +95,8 @@ DB_CONNECT_TIMEOUT=10
 # 同样不要填 localhost / 127.0.0.1
 REDIS_HOST=192.168.88.88
 REDIS_PORT=6379
-# 有密码时填写实际密码；无密码时填写 REDIS_PASSWORD=（保留空值）
-# 删除 REDIS_PASSWORD 整个配置项才会使用默认密码 xianyu@2026
-REDIS_PASSWORD=xianyu@2026
+# 有密码时填写实际密码；无密码时保留 REDIS_PASSWORD= 空值即可
+REDIS_PASSWORD=
 REDIS_DB=0
 REDIS_POOL_SIZE=800
 REDIS_SOCKET_TIMEOUT=5
@@ -107,6 +112,10 @@ REDIS_STARTUP_RETRY_BASE_DELAY=1
 REDIS_STARTUP_RETRY_CAP_DELAY=10
 
 # 说明：JWT 密钥由数据库统一托管（首次启动自动生成并持久化），无需在此配置
+
+# CORS 允许来源（逗号分隔；生产经 Nginx 同源代理无需跨域，默认留空即可；
+# 仅在前后端不同源部署时按需设置，例如：https://your-domain.com）
+CORS_ORIGINS=
 
 # 端口配置
 FRONTEND_PORT=9000
@@ -149,7 +158,8 @@ CAPTCHA_DRISSIONPAGE_HEADLESS=true
 # 分销卡券上游服务基址（「分销卡券」页面提货 + 个人设置一键创建对接卡密秘钥共用此基址）
 CARD_DOCK_BASE_URL=http://backend.zhinianboke.com
 # 个人设置「对接卡密秘钥」一键创建密钥的鉴权 key（基址复用 CARD_DOCK_BASE_URL）
-EXTERNAL_API_KEY=zhinian_bk
+# 请填入你在上游卡券系统获得的鉴权 key（不要使用公开仓库中的示例值）
+EXTERNAL_API_KEY=
 # 外部系统调用 POST /api/v1/messages/send 的 API 密钥（内部接口令牌，与闲鱼官方接口无关）
 # 留空 = 禁用该接口。配置后请使用足够长的随机串，例如：openssl rand -hex 32
 API_SECRET_KEY=
@@ -167,13 +177,68 @@ ENABLE_REMOTE_ANNOUNCEMENTS=false
 # 是否启用远程官方弹窗公告合并展示（官方服务器自身部署建议设为 false）
 ENABLE_REMOTE_POPUP_ANNOUNCEMENTS=false
 ENVEOF
+    )
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
     echo -e "${GREEN}✓ 已生成 .env.remote 文件${NC}"
     echo -e "${RED}[重要] 请先编辑 $ENV_FILE 填写远程 MYSQL_HOST / REDIS_HOST 等连接信息，${NC}"
     echo -e "${RED}       填写完成后重新运行 bash deploy_remote.sh${NC}"
     exit 0
 fi
 
+
+# 生成 32 位十六进制随机串：openssl rand -> /dev/urandom -> python secrets，全部不可用返回空
+gen_hex_secret() {
+    local value=""
+    if command -v openssl >/dev/null 2>&1; then
+        value=$(openssl rand -hex 16 2>/dev/null || true)
+    fi
+    if [ -z "$value" ] && [ -r /dev/urandom ]; then
+        value=$(od -An -N16 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n' || true)
+    fi
+    if [ -z "$value" ]; then
+        if command -v python3 >/dev/null 2>&1; then
+            value=$(python3 -c "import secrets; print(secrets.token_hex(16))" 2>/dev/null || true)
+        elif command -v python >/dev/null 2>&1; then
+            value=$(python -c "import secrets; print(secrets.token_hex(16))" 2>/dev/null || true)
+        fi
+    fi
+    printf '%s' "$value"
+}
+
+# 确保管理员初始密码已生成写入环境文件（仅首次创建管理员时使用）
+# 值为纯空白视为未配置（后端 strip 后为空）；存在重复行时去重为一行
+ensure_admin_initial_password() {
+    local pwd current
+    pwd=$(gen_hex_secret)
+    if [ -z "$pwd" ]; then
+        echo -e "${RED}错误: 无法生成 ADMIN_INITIAL_PASSWORD 随机密码（需 openssl、/dev/urandom 或 python3 之一可用）${NC}"
+        exit 1
+    fi
+    # 旧值（去掉行尾 CR）：非空白则保留用户配置，空白视为未配置覆盖；不存在则追加
+    current=$(grep -E '^ADMIN_INITIAL_PASSWORD=' "$ENV_FILE" 2>/dev/null | tail -1 | cut -d'=' -f2- | tr -d '\r' || true)
+    if [ -n "$(printf '%s' "$current" | tr -d '[:space:]')" ]; then
+        return 0
+    fi
+    if [ -n "$current" ] || grep -qE '^ADMIN_INITIAL_PASSWORD=' "$ENV_FILE" 2>/dev/null; then
+        # 原地替换单行（CRLF 行尾保留风格由 sed -i 处理，替换值不含分隔符敏感字符）
+        if grep -qE '^ADMIN_INITIAL_PASSWORD=' "$ENV_FILE" 2>/dev/null; then
+            sed -i "s|^ADMIN_INITIAL_PASSWORD=.*|ADMIN_INITIAL_PASSWORD=${pwd}|" "$ENV_FILE"
+        else
+            printf 'ADMIN_INITIAL_PASSWORD=%s\n' "$pwd" >> "$ENV_FILE"
+        fi
+    else
+        printf 'ADMIN_INITIAL_PASSWORD=%s\n' "$pwd" >> "$ENV_FILE"
+    fi
+    chmod 600 "$ENV_FILE" 2>/dev/null || true
+}
+
 # ========== 敏感字段加密（交互询问，可选） ==========
+# Fernet 密钥格式：44 个 base64 urlsafe 字符且以 = 结尾（纯正则校验，不把用户输入拼进代码）
+is_valid_fernet_key() {
+    printf '%s' "$1" | grep -qE '^[A-Za-z0-9_-]{43}=$'
+}
+# 管理员初始密码：空白/缺失时自动生成（用户已配置的非空值保留）
+ensure_admin_initial_password
 EXISTING_ENC_KEY=$(grep -E '^SECRET_ENCRYPTION_KEY=..' "$ENV_FILE" 2>/dev/null | head -1 | cut -d'=' -f2-)
 if [ -n "$EXISTING_ENC_KEY" ]; then
     echo -e "${GREEN}[提示] 敏感字段加密已启用（SECRET_ENCRYPTION_KEY 已配置，跳过询问）${NC}"
@@ -188,32 +253,38 @@ else
             elif command -v python >/dev/null 2>&1; then PY_BIN=python
             fi
             if [ -n "$PY_BIN" ]; then
-                ENC_KEY=$("$PY_BIN" -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())" 2>/dev/null)
+                ENC_KEY=$("$PY_BIN" -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())" 2>/dev/null || true)
             fi
             if [ -z "$ENC_KEY" ]; then
                 echo -e "${YELLOW}[提示] 部署机没有 python3/cryptography，请手动生成密钥后粘贴：${NC}"
                 echo '       python3 -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"'
-                read -r -p "粘贴密钥（直接回车 = 明文模式）: " ENC_KEY
+                read -r -p "粘贴密钥（直接回车 = 中止部署）: " ENC_KEY
+                ENC_KEY=$(printf '%s' "$ENC_KEY" | tr -d '\n' | xargs 2>/dev/null || printf '%s' "$ENC_KEY")
             fi
-            # 校验密钥有效性（格式错误按未提供处理，明文模式运行）
-            if [ -n "$ENC_KEY" ] && [ -n "$PY_BIN" ]; then
-                if ! "$PY_BIN" -c "from cryptography.fernet import Fernet; Fernet(b'$ENC_KEY')" >/dev/null 2>&1; then
-                    echo -e "${RED}[警告] 密钥无效（应为 44 位 urlsafe base64），将以明文模式运行${NC}"
-                    ENC_KEY=""
-                fi
+            # 校验失败直接报错中止，绝不静默退回明文模式
+            if [ -z "$ENC_KEY" ]; then
+                echo -e "${RED}[错误] 未提供有效的 SECRET_ENCRYPTION_KEY，部署中止（请生成密钥后重试）${NC}"
+                exit 1
             fi
-            if [ -n "$ENC_KEY" ]; then
-                if grep -qE '^SECRET_ENCRYPTION_KEY=' "$ENV_FILE"; then
-                    sed -i "s|^SECRET_ENCRYPTION_KEY=.*|SECRET_ENCRYPTION_KEY=${ENC_KEY}|" "$ENV_FILE"
-                else
-                    echo "SECRET_ENCRYPTION_KEY=${ENC_KEY}" >> "$ENV_FILE"
-                fi
+            if ! is_valid_fernet_key "$ENC_KEY"; then
+                echo -e "${RED}[错误] 粘贴的 SECRET_ENCRYPTION_KEY 格式无效（应为 44 位 urlsafe base64 且以 = 结尾），部署中止${NC}"
+                exit 1
+            fi
+            # 仅在不存在任何 ADMIN_INITIAL_PASSWORD 行时写入；已存在（含空白值由 ensure_admin_initial_password 处理）不覆盖
+            if ! grep -qE '^ADMIN_INITIAL_PASSWORD=' "$ENV_FILE"; then
+                ensure_admin_initial_password
+            fi
+            # 覆盖空模板行：只有该行存在且值为空时，用新密钥原地替换（绝不覆盖非空密钥）
+            if grep -qE '^SECRET_ENCRYPTION_KEY=[[:space:]]*$' "$ENV_FILE"; then
+                sed -i "s|^SECRET_ENCRYPTION_KEY=[[:space:]]*$|SECRET_ENCRYPTION_KEY=${ENC_KEY}|" "$ENV_FILE"
+                chmod 600 "$ENV_FILE" 2>/dev/null || true
                 echo -e "${GREEN}[提示] 敏感字段加密已启用，密钥已写入 .env.remote；务必备份该文件（密钥丢失将无法解密已加密凭证）${NC}"
+            elif grep -qE '^SECRET_ENCRYPTION_KEY=..' "$ENV_FILE"; then
+                echo -e "${YELLOW}[提示] .env.remote 已存在 SECRET_ENCRYPTION_KEY 非空配置，保持原值不变${NC}"
             else
-                if ! grep -qE '^SECRET_ENCRYPTION_KEY=' "$ENV_FILE"; then
-                    echo "SECRET_ENCRYPTION_KEY=" >> "$ENV_FILE"
-                fi
-                echo -e "${YELLOW}[提示] 未提供有效密钥，敏感字段将明文存储${NC}"
+                printf 'SECRET_ENCRYPTION_KEY=%s\n' "$ENC_KEY" >> "$ENV_FILE"
+                chmod 600 "$ENV_FILE" 2>/dev/null || true
+                echo -e "${GREEN}[提示] 敏感字段加密已启用，密钥已写入 .env.remote；务必备份该文件（密钥丢失将无法解密已加密凭证）${NC}"
             fi
             ;;
         *)
@@ -242,9 +313,10 @@ services:
       - MYSQL_HOST=${MYSQL_HOST}
       - MYSQL_PORT=${MYSQL_PORT:-3306}
       - MYSQL_USER=${MYSQL_USER:-xianyu}
-      - MYSQL_PASSWORD=${MYSQL_PASSWORD:-xianyu@2026}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?请在.env.remote中设置MYSQL_PASSWORD}
       - MYSQL_DATABASE=${MYSQL_DATABASE:-xianyu_data}
       - SECRET_ENCRYPTION_KEY=${SECRET_ENCRYPTION_KEY:-}
+      - ADMIN_INITIAL_PASSWORD=${ADMIN_INITIAL_PASSWORD:-}
       - DB_POOL_SIZE=${BACKEND_DB_POOL_SIZE:-800}
       - DB_MAX_OVERFLOW=${BACKEND_DB_MAX_OVERFLOW:-60}
       - DB_POOL_TIMEOUT=${DB_POOL_TIMEOUT:-30}
@@ -254,7 +326,7 @@ services:
       - DB_CONNECT_TIMEOUT=${DB_CONNECT_TIMEOUT:-10}
       - REDIS_HOST=${REDIS_HOST}
       - REDIS_PORT=${REDIS_PORT:-6379}
-      - REDIS_PASSWORD=${REDIS_PASSWORD-xianyu@2026}
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - REDIS_DB=${REDIS_DB:-0}
       - REDIS_POOL_SIZE=${REDIS_POOL_SIZE:-800}
       - REDIS_SOCKET_TIMEOUT=${REDIS_SOCKET_TIMEOUT:-5}
@@ -274,7 +346,7 @@ services:
       - ACCESS_TOKEN_EXPIRE_MINUTES=${ACCESS_TOKEN_EXPIRE_MINUTES:-1440}
       - REFRESH_TOKEN_EXPIRE_MINUTES=${REFRESH_TOKEN_EXPIRE_MINUTES:-10080}
       - INTERNAL_API_TOKEN=${INTERNAL_API_TOKEN:-}
-      - CORS_ORIGINS=*
+      - CORS_ORIGINS=${CORS_ORIGINS:-}
       - WEBSOCKET_SERVICE_URL=http://websocket:8090
       - SCHEDULER_SERVICE_URL=http://scheduler:8091
       - FRONTEND_SERVICE_URL=${FRONTEND_SERVICE_URL:-http://frontend:80}
@@ -282,7 +354,7 @@ services:
       - BACKUP_DIR=/app/backups
       - BACKEND_WEB_PUBLIC_URL=${BACKEND_WEB_PUBLIC_URL:-}
       - CARD_DOCK_BASE_URL=${CARD_DOCK_BASE_URL:-http://backend.zhinianboke.com}
-      - EXTERNAL_API_KEY=${EXTERNAL_API_KEY:-zhinian_bk}
+      - EXTERNAL_API_KEY=${EXTERNAL_API_KEY:-}
       - API_SECRET_KEY=${API_SECRET_KEY:-}
       - FRONTEND_PUBLIC_URL=${FRONTEND_PUBLIC_URL:-}
       - AUTO_START_CRAWL_JOBS=${AUTO_START_CRAWL_JOBS:-true}
@@ -321,7 +393,7 @@ services:
       - MYSQL_HOST=${MYSQL_HOST}
       - MYSQL_PORT=${MYSQL_PORT:-3306}
       - MYSQL_USER=${MYSQL_USER:-xianyu}
-      - MYSQL_PASSWORD=${MYSQL_PASSWORD:-xianyu@2026}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?请在.env.remote中设置MYSQL_PASSWORD}
       - MYSQL_DATABASE=${MYSQL_DATABASE:-xianyu_data}
       - SECRET_ENCRYPTION_KEY=${SECRET_ENCRYPTION_KEY:-}
       - DB_POOL_SIZE=${WEBSOCKET_DB_POOL_SIZE:-800}
@@ -333,7 +405,7 @@ services:
       - DB_CONNECT_TIMEOUT=${DB_CONNECT_TIMEOUT:-10}
       - REDIS_HOST=${REDIS_HOST}
       - REDIS_PORT=${REDIS_PORT:-6379}
-      - REDIS_PASSWORD=${REDIS_PASSWORD-xianyu@2026}
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - REDIS_DB=${REDIS_DB:-0}
       - REDIS_POOL_SIZE=${REDIS_POOL_SIZE:-800}
       - REDIS_SOCKET_TIMEOUT=${REDIS_SOCKET_TIMEOUT:-5}
@@ -392,7 +464,7 @@ services:
       - MYSQL_HOST=${MYSQL_HOST}
       - MYSQL_PORT=${MYSQL_PORT:-3306}
       - MYSQL_USER=${MYSQL_USER:-xianyu}
-      - MYSQL_PASSWORD=${MYSQL_PASSWORD:-xianyu@2026}
+      - MYSQL_PASSWORD=${MYSQL_PASSWORD:?请在.env.remote中设置MYSQL_PASSWORD}
       - MYSQL_DATABASE=${MYSQL_DATABASE:-xianyu_data}
       - SECRET_ENCRYPTION_KEY=${SECRET_ENCRYPTION_KEY:-}
       - DB_POOL_SIZE=${SCHEDULER_DB_POOL_SIZE:-800}
@@ -404,7 +476,7 @@ services:
       - DB_CONNECT_TIMEOUT=${DB_CONNECT_TIMEOUT:-10}
       - REDIS_HOST=${REDIS_HOST}
       - REDIS_PORT=${REDIS_PORT:-6379}
-      - REDIS_PASSWORD=${REDIS_PASSWORD-xianyu@2026}
+      - REDIS_PASSWORD=${REDIS_PASSWORD:-}
       - REDIS_DB=${REDIS_DB:-0}
       - REDIS_POOL_SIZE=${REDIS_POOL_SIZE:-800}
       - REDIS_SOCKET_TIMEOUT=${REDIS_SOCKET_TIMEOUT:-5}
@@ -513,23 +585,23 @@ mkdir -p \
 
 # ========== 部署 ==========
 echo -e "${YELLOW}步骤 1/3: 拉取最新镜像（旧容器保持运行，减少停机时间）...${NC}"
-$DC_CMD pull
+"${DC_CMD[@]}" pull
 echo -e "${GREEN}✓ 镜像拉取完成${NC}"
 
 echo ""
 echo -e "${YELLOW}步骤 2/3: 停止旧容器（仅本项目）...${NC}"
-$DC_CMD down 2>/dev/null || true
+"${DC_CMD[@]}" down 2>/dev/null || true
 echo -e "${GREEN}✓ 旧容器已清理${NC}"
 
 echo ""
 echo -e "${YELLOW}步骤 3/3: 启动服务...${NC}"
-$DC_CMD up -d
+"${DC_CMD[@]}" up -d
 echo -e "${GREEN}✓ 服务已启动${NC}"
 
 echo ""
 echo "[信息] 等待服务启动..."
 sleep 15
-$DC_CMD ps
+"${DC_CMD[@]}" ps
 
 # 读取端口配置
 frontend_port=$(grep -E "^FRONTEND_PORT=" "$ENV_FILE" 2>/dev/null | cut -d '=' -f2 | tr -d '\r' || echo "9000")
@@ -554,7 +626,7 @@ echo "  WebSocket:   http://服务器IP:${websocket_port}"
 echo "  Scheduler:   http://服务器IP:${scheduler_port}"
 echo ""
 echo "常用命令："
-echo "  查看日志: $DC_CMD logs -f"
-echo "  停止服务: $DC_CMD down"
-echo "  重启服务: $DC_CMD restart"
+echo "  查看日志: ${DC_CMD[*]} logs -f"
+echo "  停止服务: ${DC_CMD[*]} down"
+echo "  重启服务: ${DC_CMD[*]} restart"
 echo ""

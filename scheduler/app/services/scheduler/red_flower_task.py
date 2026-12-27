@@ -32,12 +32,13 @@ from common.models.xy_order import XYOrder
 from common.utils.temporal.time_utils import get_beijing_now_naive
 from common.utils.xianyu.xianyu_utils import trans_cookies, generate_sign
 from common.utils.account.cookie_refresh import (
-    is_token_expired_error, handle_token_expired_response,
-    update_account_cookies_in_db,
+    is_token_expired_error,
+    apply_cookie_updates_to_account,
     is_session_expired_error, trigger_password_login_async,
     mark_account_session_expired, extract_cookies_from_response,
-    merge_cookies, is_account_session_cooled,
+    is_account_session_cooled,
 )
+from common.utils.account.proxy import get_account_proxy_route
 
 
 # 全局冷却缓存：订单号 -> 冷却过期时间
@@ -380,27 +381,32 @@ class RedFlowerTask:
 
             retry_tag = "[令牌过期重试] " if is_retry else ""
 
-            # 发送请求
-            async with aiohttp.ClientSession() as http_session:
+            # 发送请求（账号配置了代理时走代理，与长连接保持同一出口 IP）
+            proxy_route = await get_account_proxy_route(account_id)
+            async with aiohttp.ClientSession(connector=proxy_route.connector) as http_session:
                 async with http_session.post(
                     "https://h5api.m.goofish.com/h5/mtop.taobao.idlemessage.red.flower/1.0/",
                     params=params,
                     data={"data": data_val},
                     headers=headers,
+                    proxy=proxy_route.request_proxy,
                     timeout=aiohttp.ClientTimeout(total=self.REQUEST_TIMEOUT),
                 ) as response:
                     result = await response.json()
                     ret_list = result.get("ret", [])
                     ret_msg = ret_list[0] if ret_list else "未知错误"
 
-                    # ---- 处理响应中的 Set-Cookie，更新到数据库 ----
+                    # ---- 处理响应中的 Set-Cookie，合并到数据库 ----
                     new_resp_cookies = extract_cookies_from_response(response)
                     if new_resp_cookies:
-                        cookie_str = merge_cookies(cookie_str, new_resp_cookies)
-                        await update_account_cookies_in_db(account_id, cookie_str)
+                        # 响应 Set-Cookie 中的新字段在行锁保护下合并写回数据库，并以合并结果继续后续流程
+                        cookie_str, cookie_saved = await apply_cookie_updates_to_account(
+                            account_id, cookie_str, new_resp_cookies
+                        )
                         logger.info(
                             f"[求小红花] {retry_tag}账号 {account_id} "
-                            f"从Set-Cookie合并了 {len(new_resp_cookies)} 个字段并更新数据库"
+                            f"从Set-Cookie合并了 {len(new_resp_cookies)} 个字段，"
+                            f"{'已更新数据库' if cookie_saved else '但写入数据库失败'}"
                         )
 
                     # ---- 成功 ----
@@ -425,15 +431,10 @@ class RedFlowerTask:
                                 f"[求小红花] 账号 {account_id} 订单 {order_no} "
                                 f"令牌过期: {ret_msg}，准备用Set-Cookie刷新后重试"
                             )
-                            has_new, refreshed_cookie = handle_token_expired_response(
-                                response, cookie_str
-                            )
-                            if has_new:
-                                # 更新数据库
-                                await update_account_cookies_in_db(account_id, refreshed_cookie)
-                                # 使用新Cookie重试一次
+                            if new_resp_cookies:
+                                # 响应 Set-Cookie 已合并写回数据库，使用合并后的新Cookie重试一次
                                 return await self._request_red_flower(
-                                    session, account_id, refreshed_cookie, order, is_retry=True,
+                                    session, account_id, cookie_str, order, is_retry=True,
                                 )
                             else:
                                 # 响应中没有Set-Cookie，标记冷却并触发密码登录

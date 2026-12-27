@@ -21,6 +21,7 @@ from app.core.security import decode_token
 from common.db.session import async_session_maker
 from common.models import User, UserRole, UserStatus
 from common.schemas.auth import TokenPayload
+from common.utils.crypto.security import token_version_matches
 
 settings = get_settings()
 
@@ -49,6 +50,9 @@ async def get_current_user(
         raise credentials_exception
     if payload.sub is None:
         raise credentials_exception
+    # 刷新令牌不能当作访问令牌使用
+    if payload.type == "refresh":
+        raise credentials_exception
 
     # 查询用户
     from sqlalchemy import select
@@ -56,6 +60,10 @@ async def get_current_user(
     user = result.scalar_one_or_none()
 
     if not user:
+        raise credentials_exception
+
+    # 令牌版本校验：登出/改密/重置密码后旧令牌立即失效；缺少 ver 声明的旧令牌一律无效
+    if not token_version_matches(payload.ver, getattr(user, "token_version", 0) or 0):
         raise credentials_exception
 
     # RBAC：一次性解析角色绑定并回填超管身份，避免 200+ 处调用点重复查库

@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass
 from functools import partial
@@ -16,7 +17,6 @@ from typing import Any
 from urllib.parse import urlparse
 
 import aiohttp
-import requests
 from loguru import logger
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -27,11 +27,23 @@ from common.db.session import async_session_maker
 from common.models.system_setting import SystemSetting
 from common.models.user_setting import UserSetting
 from common.models.xy_account import XYAccount
+from common.utils.net.safe_http import (
+    pinned_aiohttp_session,
+    pinned_httpx_sync_client,
+    read_aiohttp_limited,
+    read_httpx_limited_sync,
+    redirect_error_message,
+    resolve_public_target,
+    resolve_public_target_sync,
+)
 
 
 TOKEN_REMOTE_URL_SETTING_KEY = "token.remote_url"
 TOKEN_REMOTE_SECRET_KEY_SETTING_KEY = "token.remote_secret_key"
 REMOTE_TOKEN_TYPE = "xianyu_token"
+
+# 远程接口响应体上限：正常返回仅为一小段 JSON（token / device_id / message）
+_REMOTE_TOKEN_RESPONSE_MAX_BYTES = 1024 * 1024
 
 # 连通性测试会故意传空 Cookie，远程接口若只抱怨 Cookie 长度，说明地址与秘钥均已通过校验
 REMOTE_TOKEN_EMPTY_COOKIES_HINTS = (
@@ -118,8 +130,12 @@ def validate_remote_token_settings(url: str, secret_key: str) -> str | None:
         valid_url = False
     if not valid_url:
         return "远程URL格式无效，请填写以 http:// 或 https:// 开头的完整地址"
+    if parsed.username is not None or parsed.password is not None:
+        return "远程URL不允许包含用户名或密码"
     if any(ord(char) < 32 or ord(char) == 127 for char in clean_secret_key):
         return "秘钥不能包含换行或控制字符"
+    # DNS 解析与公网地址校验由 resolve_public_target(_sync) 在调用/保存前统一完成，
+    # 避免在异步请求路径中同步阻塞事件循环以及重复解析。
     return None
 
 
@@ -228,13 +244,32 @@ def _log_remote_token_failure(
     response_body: Any = None,
     error: BaseException | None = None,
 ) -> None:
-    """完整记录失败请求与响应；同步、异步及测试入口共享同一日志格式。"""
+    """记录失败请求摘要（脱敏：不含明文秘钥、Cookie 与响应体内容）；同步、异步及测试入口共享同一日志格式。"""
+    raw_url = str(url).strip()
+    parsed_url = urlparse(raw_url)
+    url_without_query = parsed_url._replace(query="", fragment="").geturl()
+    if isinstance(response_headers, dict):
+        header_keys = list(response_headers.keys())
+    elif response_headers:
+        try:
+            header_keys = [str(item[0]) for item in response_headers]
+        except Exception:
+            header_keys = type(response_headers).__name__
+    else:
+        header_keys = []
+    if isinstance(response_body, dict):
+        body_summary = {"keys": list(response_body.keys())}
+    elif isinstance(response_body, str):
+        body_summary = {"type": "str", "length": len(response_body)}
+    elif isinstance(response_body, (list, tuple)):
+        body_summary = {"type": type(response_body).__name__, "length": len(response_body)}
+    else:
+        body_summary = {"type": type(response_body).__name__}
     logger.opt(exception=error).error(
-        "远程Token请求失败：method=POST url={} query={} request_headers={} request_body={} "
-        "status_code={} response_headers={} response_body={} exception={}",
-        str(url).strip(), urlparse(str(url).strip()).query,
-        {"X-API-Key": str(secret_key).strip()}, _build_remote_token_payload(cookies),
-        status_code, response_headers, response_body,
+        "远程Token请求失败：method=POST url={} secret_key_len={} cookies_len={} "
+        "status_code={} response_header_keys={} response_body_summary={} exception={}",
+        url_without_query, len(str(secret_key or "").strip()), len(str(cookies or "")),
+        status_code, header_keys, body_summary,
         f"{type(error).__name__}: {error}" if error else "",
     )
 
@@ -318,25 +353,54 @@ async def request_remote_xianyu_token(
             duration_seconds=0,
         )
 
+    clean_url = str(url).strip()
+    try:
+        target = await resolve_public_target(clean_url, "远程URL")
+    except ValueError as exc:
+        _log_remote_token_failure(url, secret_key, cookies, error=exc)
+        return RemoteTokenResult(
+            success=False,
+            message=str(exc),
+            response_json=None,
+            status_code=0,
+            duration_seconds=0,
+        )
+
     started_at = time.time()
     status_code, response_headers, response_body = 0, None, None
     try:
-        async with aiohttp.ClientSession() as session:
+        async with pinned_aiohttp_session(
+            target, timeout=aiohttp.ClientTimeout(total=timeout_seconds)
+        ) as session:
             async with session.post(
-                str(url).strip(),
+                clean_url,
                 json=_build_remote_token_payload(cookies),
                 headers={"X-API-Key": str(secret_key).strip()},
-                timeout=aiohttp.ClientTimeout(total=timeout_seconds),
+                allow_redirects=False,
             ) as response:
                 status_code, response_headers = response.status, list(response.headers.items())
-                try:
-                    response_body = await response.json(content_type=None)
-                except Exception:
-                    response_body = await response.text()
-                    raise
-                result = _parse_remote_token_response(
-                    response_body, status_code, time.time() - started_at,
+                raw_body = await read_aiohttp_limited(response, _REMOTE_TOKEN_RESPONSE_MAX_BYTES)
+                text_body = raw_body.decode("utf-8", errors="replace")
+                # 不跟随重定向：跳转目标未经过公网地址校验，重定向一律按失败处理
+                redirect_message = redirect_error_message(
+                    status_code, response_headers, "远程URL", clean_url
                 )
+                if redirect_message:
+                    result = RemoteTokenResult(
+                        success=False, message=redirect_message,
+                        response_json=None,
+                        status_code=status_code,
+                        duration_seconds=time.time() - started_at,
+                    )
+                else:
+                    try:
+                        response_body = json.loads(text_body)
+                    except Exception:
+                        response_body = text_body
+                        raise
+                    result = _parse_remote_token_response(
+                        response_body, status_code, time.time() - started_at,
+                    )
                 if not result.success:
                     _log_remote_token_failure(
                         url, secret_key, cookies, status_code=status_code,
@@ -408,17 +472,56 @@ def request_remote_xianyu_token_sync(
             duration_seconds=0,
         )
 
-    started_at = time.time()
+    clean_url = str(url).strip()
     try:
-        response = requests.post(
-            str(url).strip(),
-            json=_build_remote_token_payload(cookies),
-            headers={"X-API-Key": str(secret_key).strip()},
-            timeout=timeout_seconds,
+        target = resolve_public_target_sync(clean_url, "远程URL")
+    except ValueError as exc:
+        _log_remote_token_failure(url, secret_key, cookies, error=exc)
+        return RemoteTokenResult(
+            success=False,
+            message=str(exc),
+            response_json=None,
+            status_code=0,
+            duration_seconds=0,
         )
+
+    started_at = time.time()
+    response = None
+    try:
+        with pinned_httpx_sync_client(
+            target, timeout=timeout_seconds, follow_redirects=False
+        ) as client:
+            # 流式读取并限制响应体大小，与异步路径保持一致；不跟随重定向
+            response = read_httpx_limited_sync(
+                client,
+                "POST",
+                clean_url,
+                json=_build_remote_token_payload(cookies),
+                headers={"X-API-Key": str(secret_key).strip()},
+                max_bytes=_REMOTE_TOKEN_RESPONSE_MAX_BYTES,
+                label="远程URL",
+            )
     except Exception as exc:
         _log_remote_token_failure(url, secret_key, cookies, error=exc)
         raise
+
+    # 不跟随重定向：跳转目标未经过公网地址校验，重定向一律按失败处理
+    redirect_message = redirect_error_message(
+        response.status_code, response.headers, "远程URL", clean_url
+    )
+    if redirect_message:
+        result = RemoteTokenResult(
+            success=False, message=redirect_message,
+            response_json=None,
+            status_code=response.status_code,
+            duration_seconds=time.time() - started_at,
+        )
+        _log_remote_token_failure(
+            url, secret_key, cookies, status_code=response.status_code,
+            response_headers=list(response.headers.items()),
+        )
+        return result
+
     try:
         response_json = response.json()
     except Exception as exc:

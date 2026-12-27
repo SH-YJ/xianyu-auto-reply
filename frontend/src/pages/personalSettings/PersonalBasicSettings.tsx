@@ -413,7 +413,7 @@ export function PersonalBasicSettings({ settings, finance }: PersonalBasicSettin
               <Input.Password
                 value={newPassword}
                 onChange={(event) => setNewPassword(event.target.value)}
-                placeholder="请输入新密码（至少6位）"
+                placeholder="请输入新密码（至少8位）"
               />
             </Form.Item>
                         <Form.Item

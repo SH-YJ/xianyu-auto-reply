@@ -27,11 +27,13 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
+    cors_origins = settings.cors_origins
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=settings.cors_origins,
-        allow_credentials=True,
-        allow_methods=["*"],
+        allow_origins=cors_origins,
+        # 通配来源不允许携带凭证；显式域名时仍兼容凭证（登录仅用 Authorization 头）
+        allow_credentials="*" not in cors_origins,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
         allow_headers=["*"],
     )
 

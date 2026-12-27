@@ -19,6 +19,7 @@ from app.api.deps import get_db_session as get_db, require_permission
 from app.modules.monitor.services.crawler import get_goofish_crawl_manager
 from common.models.goofish_crawl_item import GoofishCrawlItem
 from common.models.goofish_crawl_job import GoofishCrawlJob
+from common.models.xy_account import XYAccount
 from common.models.user import User
 from common.schemas.common import ApiResponse
 
@@ -114,6 +115,16 @@ async def create_job(
 ):
     """创建采集任务"""
     try:
+        # 校验账号存在且属于当前用户
+        account = (await db.execute(
+            select(XYAccount).where(
+                XYAccount.account_id == payload.cookie_id,
+                XYAccount.owner_id == current_user.id,
+            )
+        )).scalars().first()
+        if not account:
+            return ApiResponse(success=False, message="账号不存在或无权操作")
+
         job = GoofishCrawlJob(
             owner_id=current_user.id,
             cookie_id=payload.cookie_id,
@@ -260,9 +271,11 @@ async def run_once_job(
         if not job:
             return {"success": False, "error": "任务不存在", "upserted": 0, "total": 0}
         
-        # 查询账号Cookie
-        from common.models.xy_account import XYAccount
-        account_stmt = select(XYAccount).where(XYAccount.account_id == job.cookie_id)
+        # 查询账号Cookie（仅限当前用户自己的账号）
+        account_stmt = select(XYAccount).where(
+            XYAccount.account_id == job.cookie_id,
+            XYAccount.owner_id == current_user.id,
+        )
         account_result = await db.execute(account_stmt)
         account = account_result.scalar_one_or_none()
         

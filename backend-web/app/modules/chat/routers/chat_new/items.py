@@ -40,6 +40,7 @@ from app.modules.items.services.xianyu_item_edit import fetch_item_platform_stat
 from common.services.items.auto_relist_utils import naive_beijing
 from common.services.items.item_service import update_item_shelf_status
 from common.services.integrations.xianyu_mtop import get_system_proxy, mtop_call
+from common.utils.account.cookie_refresh import save_account_cookies_delta
 from common.db.redis_client import get_redis_client
 from common.models import User, XYAccount, XYCatalogItem, XYOrder
 from common.schemas.common import ApiResponse
@@ -168,9 +169,9 @@ async def _check_item_shelf_live(db: AsyncSession, account: XYAccount, item_id: 
         owner_id=account.owner_id,
         proxy=proxy,
     )
-    # 平台可能刷新了登录令牌，回写账号 Cookie
+    # 平台可能刷新了登录令牌：只把变化的字段合并写回数据库，内存账号对象同步且不标记为脏
     if result.get("cookies_str"):
-        account.cookie = result["cookies_str"]
+        await save_account_cookies_delta(account, result["cookies_str"])
 
     shelf_status = "on_sale"
     if result.get("success"):

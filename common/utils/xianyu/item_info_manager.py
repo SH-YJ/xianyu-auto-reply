@@ -11,6 +11,11 @@ from typing import Optional, Dict, Any, List
 
 from loguru import logger
 
+from common.utils.account.cookie_refresh import (
+    apply_cookie_updates_to_account,
+    extract_cookies_from_response,
+)
+from common.utils.account.proxy import AiohttpProxyRoute, get_account_proxy_route
 from common.utils.text.text_utils import safe_str
 
 # 兼容「46人想要」「1万人想要」「1.2万人想要」「1万+人想要」等格式
@@ -87,6 +92,8 @@ class ItemInfoManager:
         self.cookies = self._parse_cookies(cookies_str)
         self.session = session
         self._own_session = False
+        # 账号代理路由：自建会话时按账号代理配置解析；外部传入会话时保持直连
+        self._proxy_route = AiohttpProxyRoute()
     
     def _parse_cookies(self, cookies_str: str) -> dict:
         """解析Cookie字符串为字典"""
@@ -109,6 +116,8 @@ class ItemInfoManager:
         """
         if not self.session:
             import aiohttp
+            # 账号配置了代理时走代理，与长连接保持同一出口 IP
+            self._proxy_route = await get_account_proxy_route(self.cookie_id)
             headers = {
                 'accept': 'application/json',
                 'accept-encoding': 'gzip, deflate, br',  # 排除zstd，aiohttp不支持
@@ -121,7 +130,7 @@ class ItemInfoManager:
                 'user-agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
                 'cookie': self.cookies_str
             }
-            connector = aiohttp.TCPConnector(limit=100, limit_per_host=30)
+            connector = self._proxy_route.connector or aiohttp.TCPConnector(limit=100, limit_per_host=30)
             self.session = aiohttp.ClientSession(
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=30),
@@ -219,6 +228,7 @@ class ItemInfoManager:
             async with self.session.post(
                 'https://h5api.m.goofish.com/h5/mtop.idle.web.xyh.item.list/1.0/',
                 params=params,
+                proxy=self._proxy_route.request_proxy,
                 data={'data': data_val},
                 headers=headers
             ) as response:
@@ -226,15 +236,14 @@ class ItemInfoManager:
 
                 # 检查并更新Cookie
                 if 'set-cookie' in response.headers:
-                    new_cookies = {}
-                    for cookie in response.headers.getall('set-cookie', []):
-                        if '=' in cookie:
-                            name, value = cookie.split(';')[0].split('=', 1)
-                            new_cookies[name.strip()] = value.strip()
+                    new_cookies = extract_cookies_from_response(response)
 
                     if new_cookies:
-                        self.cookies.update(new_cookies)
-                        self.cookies_str = '; '.join([f"{k}={v}" for k, v in self.cookies.items()])
+                        # 响应 Set-Cookie 中的新字段在行锁保护下合并写回数据库，并以合并结果同步内存 Cookie
+                        self.cookies_str, _cookie_saved = await apply_cookie_updates_to_account(
+                            self.cookie_id, self.cookies_str, new_cookies
+                        )
+                        self.cookies = self._parse_cookies(self.cookies_str)
                         if update_config_cookies_callback:
                             await update_config_cookies_callback()
 

@@ -98,7 +98,7 @@ async def send_message(request: SendMessageRequest):
         
         # 验证秘钥
         if not verify_api_key(cleaned_api_key):
-            logger.warning(f"API秘钥验证失败: {cleaned_api_key}")
+            logger.warning(f"API秘钥验证失败（长度={len(cleaned_api_key)}）")
             return SendMessageResponse(
                 success=False,
                 message="API秘钥验证失败"

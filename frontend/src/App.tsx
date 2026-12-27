@@ -5,7 +5,7 @@ import { useAuthStore } from '@/store/authStore'
 import { MainLayout } from '@/components/layout/MainLayout'
 import { Toast } from '@/components/common/feedback/Toast'
 import { DisclaimerModal } from '@/components/common/business/DisclaimerModal'
-import { verifyToken, getPublicSettings } from '@/api/auth/auth'
+import { verifyToken, getPublicSettings, logout as apiLogout } from '@/api/auth/auth'
 import { getHiddenMenuKeysFromSettings, getSystemSettings, getUserSetting, normalizeDisclaimerSettings, updateUserSetting } from '@/api/system/settings'
 import { getMenuAccessFallbackPath, isPathBlockedForUser } from '@/config/navigation'
 import { useMenuVisibilityStore } from '@/store/menuVisibilityStore'
@@ -240,7 +240,12 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
   }
 
   // 不同意免责声明
-  const handleDisagreeDisclaimer = () => {
+  const handleDisagreeDisclaimer = async () => {
+    try {
+      await apiLogout()
+    } catch {
+      // 服务端撤销失败也继续本地清理
+    }
     clearAuth()
     setAuthState('unauthenticated')
     setShowDisclaimer(false)

@@ -2,15 +2,21 @@
 
 提供确认收货消息的增删改查接口
 """
+from __future__ import annotations
+
+import re
+
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_current_user, get_db_session
+from app.api.deps import get_current_active_user, get_db_session
 from common.models.confirm_receipt_message import ConfirmReceiptMessage
 from common.models.user import User
+from common.models.xy_account import XYAccount
 from common.schemas.common import ApiResponse
+from common.utils.crypto.auth_scope import resolve_owner_scope
 from common.utils.media.local_image_upload import ImageUploadError, save_uploaded_image
 from common.utils.temporal.time_utils import get_beijing_now_naive
 
@@ -19,6 +25,17 @@ router = APIRouter(tags=["confirm-receipt-messages"])
 # 图片保存目录 - 使用统一的静态文件根目录（兼容Docker共享卷）
 from app.core.paths import STATIC_ROOT
 UPLOAD_DIR = str(STATIC_ROOT / "uploads" / "confirm_receipt")
+
+
+async def _ensure_account_owned(account_id: str, current_user: User, db: AsyncSession) -> None:
+    """校验账号存在且属于当前用户（超管可访问全部账号）。"""
+    owner_id, _ = resolve_owner_scope(current_user)
+    stmt = select(XYAccount).where(XYAccount.account_id == account_id)
+    if owner_id is not None:
+        stmt = stmt.where(XYAccount.owner_id == owner_id)
+    account = (await db.execute(stmt)).scalars().first()
+    if not account:
+        raise HTTPException(status_code=404, detail="账号不存在或无权操作")
 
 
 class ConfirmReceiptMessageResponse(BaseModel):
@@ -39,9 +56,10 @@ class ConfirmReceiptMessageUpdate(BaseModel):
 async def get_confirm_receipt_message(
     account_id: str,
     db: AsyncSession = Depends(get_db_session),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_active_user),
 ):
     """获取账号的确认收货消息配置"""
+    await _ensure_account_owned(account_id, current_user, db)
     result = await db.execute(
         select(ConfirmReceiptMessage).where(ConfirmReceiptMessage.account_id == account_id)
     )
@@ -62,9 +80,10 @@ async def update_confirm_receipt_message(
     account_id: str,
     data: ConfirmReceiptMessageUpdate,
     db: AsyncSession = Depends(get_db_session),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_active_user),
 ):
     """更新账号的确认收货消息配置"""
+    await _ensure_account_owned(account_id, current_user, db)
     result = await db.execute(
         select(ConfirmReceiptMessage).where(ConfirmReceiptMessage.account_id == account_id)
     )
@@ -96,14 +115,16 @@ async def upload_confirm_receipt_image(
     account_id: str,
     image: UploadFile = File(...),
     db: AsyncSession = Depends(get_db_session),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_active_user),
 ):
     """上传确认收货消息图片"""
+    await _ensure_account_owned(account_id, current_user, db)
+    safe_prefix = re.sub(r"[^A-Za-z0-9_-]", "", account_id)[:64] or str(current_user.id)
     try:
         _, filename, _ = await save_uploaded_image(
             image,
             UPLOAD_DIR,
-            filename_prefix=account_id,
+            filename_prefix=safe_prefix,
             short_uuid=True,
         )
     except ImageUploadError as exc:

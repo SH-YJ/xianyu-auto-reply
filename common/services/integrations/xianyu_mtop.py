@@ -25,14 +25,29 @@ import aiohttp
 from loguru import logger
 
 from common.utils.account.cookie_refresh import (
+    apply_cookie_updates_to_account,
     extract_cookies_from_response,
     is_session_expired_error,
     mark_account_session_expired,
     merge_cookies,
     trigger_password_login_async,
-    update_account_cookies_in_db,
+)
+from common.utils.account.proxy import (
+    get_account_proxy_route,
+    resolve_aiohttp_proxy_route_from_url,
+)
+from common.utils.net.safe_http import (
+    ensure_not_redirected,
+    pinned_aiohttp_session,
+    read_aiohttp_text_limited,
+    resolve_public_target,
 )
 from common.utils.xianyu.xianyu_utils import generate_sign, trans_cookies
+
+# 代理 API 单次请求超时（秒）
+_PROXY_API_TIMEOUT_SECONDS = 10
+# 代理 API 响应体上限：正常返回仅为一行 IP:PORT，与 websocket 侧同类实现保持一致（64KB）
+_PROXY_API_MAX_RESPONSE_BYTES = 64 * 1024
 
 # 令牌过期/缺失标志（命中则用 Set-Cookie 刷新 _m_h5_tk 后重试）
 # 注意：闲鱼历史拼写为 EXOIRED，同时兼容标准拼写 EXPIRED 与 EMPTY（首次无令牌）
@@ -63,6 +78,17 @@ VALIDATE_MARKERS = (
 _MAX_ATTEMPTS = 3
 
 
+def redact_proxy_url(text: str) -> str:
+    """脱敏文本中可能出现的带凭据代理 URL（user:pass@host），避免密码进入日志
+
+    aiohttp 等客户端的连接异常消息可能携带完整代理 URL（含 user:pass@ 凭据），
+    统一在入日志前把 '://user:pass@' 替换为 '://***@'。
+    """
+    if not text:
+        return text
+    return re.sub(r"(://)([^/@\s:]+):([^/@\s]+)@", r"\1***:***@", str(text))
+
+
 def extract_punish_url(res_json: Optional[Dict[str, Any]]) -> str:
     """从 mtop 返回中提取风控验证（punish）链接。
 
@@ -91,13 +117,19 @@ async def fetch_proxy_from_api(api_url: str, account_id: str = "") -> Optional[s
     if not api_url:
         return None
     try:
-        timeout = aiohttp.ClientTimeout(total=10)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(api_url) as resp:
+        # 代理 API 地址可能由普通用户在监控任务中填写：解析并固定到公网 IP（防 SSRF / DNS 重绑定）
+        target = await resolve_public_target(api_url, "代理API地址")
+        timeout = aiohttp.ClientTimeout(total=_PROXY_API_TIMEOUT_SECONDS)
+        async with pinned_aiohttp_session(target, timeout=timeout) as session:
+            async with session.get(api_url, allow_redirects=False) as resp:
+                # 不跟随重定向：跳转目标未经过公网地址校验
+                ensure_not_redirected(
+                    resp.status, resp.headers, "代理API地址", request_url=api_url
+                )
                 if resp.status != 200:
                     logger.warning(f"【{account_id}】代理API返回状态码 {resp.status}，本次直连")
                     return None
-                text = (await resp.text() or "").strip()
+                text = (await read_aiohttp_text_limited(resp, _PROXY_API_MAX_RESPONSE_BYTES) or "").strip()
         if not text:
             logger.warning(f"【{account_id}】代理API返回内容为空，本次直连")
             return None
@@ -118,7 +150,11 @@ async def fetch_proxy_from_api(api_url: str, account_id: str = "") -> Optional[s
         logger.info(f"【{account_id}】代理API获取成功: http://{host}:{port}")
         return f"http://{host}:{port}"
     except asyncio.TimeoutError:
-        logger.warning(f"【{account_id}】代理API调用超时（10s），本次直连")
+        logger.warning(f"【{account_id}】代理API调用超时（{_PROXY_API_TIMEOUT_SECONDS}s），本次直连")
+        return None
+    except ValueError as exc:
+        # 地址非法 / 指向内网、返回重定向或响应体超限
+        logger.warning(f"【{account_id}】代理API地址校验或响应异常，本次直连: {exc}")
         return None
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"【{account_id}】代理API调用异常: {exc}，本次直连")
@@ -175,7 +211,8 @@ async def mtop_call(
     """调用闲鱼 mtop 接口，统一处理令牌过期/Session过期/风控。
 
     Args:
-        proxy: 代理地址URL（http://host:port 或 socks5://user:pass@host:port），空则直连。
+        proxy: 调用方显式指定的代理地址URL（http://host:port 或 socks5://user:pass@host:port）。
+            不传时使用账号配置的代理（与长连接同一出口 IP），账号未配置代理时直连。
         request_method: mtop 请求方法，默认 POST；视频初始化等抓包为 GET 的接口可指定 GET。
 
     Returns:
@@ -189,7 +226,9 @@ async def mtop_call(
         }
     """
     current_cookies = cookies_str
-    token_refreshed = False
+    # 本次调用期间从 Set-Cookie 获得的 Cookie 字段增量：写库时只合并这些字段（行锁保护），
+    # 不再用「内存整串」覆盖数据库，避免与其它路径的并发写回互相覆盖丢字段
+    refreshed_cookie_fields: Dict[str, str] = {}
     last_error = ""
     url = f"https://h5api.m.goofish.com/h5/{api}/{version}/"
 
@@ -241,15 +280,21 @@ async def mtop_call(
 
         try:
             timeout = aiohttp.ClientTimeout(total=30)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                # 代理为 HTTP 代理（来自代理API的 http://host:port），aiohttp 原生支持，无需额外依赖
+            # 代理优先级：调用方显式指定的代理（系统代理 / 任务代理）> 账号配置的代理 > 直连。
+            # 未显式指定时按账号配置走代理，使携带账号 Cookie 的请求与长连接保持同一出口 IP；
+            # socks 代理由会话 connector 承担，HTTP 代理走请求级 proxy 参数
+            if proxy:
+                proxy_route = resolve_aiohttp_proxy_route_from_url(proxy, account_id=account_id)
+            else:
+                proxy_route = await get_account_proxy_route(account_id, owner_id=owner_id)
+            async with aiohttp.ClientSession(connector=proxy_route.connector, timeout=timeout) as session:
                 method = request_method.upper()
                 if method == "GET":
                     request = session.get(
                         url,
                         params={**params, form_field: data_val},
                         headers=headers,
-                        proxy=proxy or None,
+                        proxy=proxy_route.request_proxy,
                     )
                 elif method == "POST":
                     request = session.post(
@@ -257,7 +302,7 @@ async def mtop_call(
                         params=params,
                         data={form_field: data_val},
                         headers=headers,
-                        proxy=proxy or None,
+                        proxy=proxy_route.request_proxy,
                     )
                 else:
                     return {
@@ -268,7 +313,8 @@ async def mtop_call(
                     res_json = await resp.json(content_type=None)
                     set_cookies = extract_cookies_from_response(resp)
         except Exception as exc:  # noqa: BLE001
-            last_error = f"请求异常: {exc}"
+            # 异常消息可能携带含 user:pass@ 凭据的代理 URL，入日志前先脱敏
+            last_error = f"请求异常: {redact_proxy_url(str(exc))}"
             logger.warning(f"【{account_id}】{api} {last_error}")
             await asyncio.sleep(0.5)
             continue
@@ -277,17 +323,24 @@ async def mtop_call(
         ret_msg = ret[0] if ret else ""
 
         if "SUCCESS::" in ret_msg:
-            # 期间刷新过令牌：把最新 Cookie 写回数据库
-            if token_refreshed:
-                await update_account_cookies_in_db(account_id, current_cookies, owner_id=owner_id)
-                logger.info(f"【{account_id}】{api} 令牌已刷新并更新到数据库")
+            # 期间从 Set-Cookie 刷新过令牌：把本次获得的字段增量在行锁保护下合并写回数据库，
+            # 并以数据库合并结果作为返回的 Cookie（与数据库保持一致）
+            if refreshed_cookie_fields:
+                current_cookies, saved = await apply_cookie_updates_to_account(
+                    account_id, current_cookies, refreshed_cookie_fields, owner_id=owner_id
+                )
+                if saved:
+                    logger.info(f"【{account_id}】{api} 令牌已刷新，{len(refreshed_cookie_fields)} 个Cookie字段已合并写回数据库")
+                else:
+                    logger.warning(f"【{account_id}】{api} 刷新的Cookie字段合并写回数据库失败，本次仅在内存中生效")
             return {"success": True, "account_invalid": False, "res": res_json, "error": "", "cookies_str": current_cookies}
 
         # 令牌过期/缺失：从 Set-Cookie 取新 _m_h5_tk 重签重试
         if any(marker in ret_msg for marker in _TOKEN_EXPIRED_MARKERS):
             if set_cookies:
+                # 内存合并仅供下一次重试签名使用；数据库写入只提交本次获得的字段增量
                 current_cookies = merge_cookies(current_cookies, set_cookies)
-                token_refreshed = True
+                refreshed_cookie_fields.update(set_cookies)
                 logger.info(f"【{account_id}】{api} 令牌过期，已从 Set-Cookie 刷新 {len(set_cookies)} 个字段，重试")
             else:
                 logger.warning(f"【{account_id}】{api} 令牌过期但响应无 Set-Cookie，重试")

@@ -23,6 +23,13 @@ from loguru import logger
 from sqlalchemy import select
 
 from common.models.xy_order import XYOrder
+from common.utils.net.safe_http import (
+    TEXT_RESPONSE_MAX_BYTES,
+    ensure_not_redirected,
+    pinned_aiohttp_session,
+    read_aiohttp_text_limited,
+    resolve_public_target,
+)
 
 
 async def process_order_unregister(account_id: str, order_no: str) -> None:
@@ -75,28 +82,55 @@ async def process_order_unregister(account_id: str, order_no: str) -> None:
     timeout_obj = aiohttp.ClientTimeout(total=timeout_seconds)
     all_success = True
     fail_detail = ''
-    async with aiohttp.ClientSession() as http_session:
-        for idx, block in enumerate(blocks, 1):
-            link_match = re.search(r'https?://\S+', block)
-            link_url = link_match.group(0) if link_match else ''
-            payload = {'delivery_content': block, 'link_url': link_url}
-            try:
-                # 以 form-data（application/x-www-form-urlencoded）提交：data=dict
-                async with http_session.post(cancel_url, data=payload, timeout=timeout_obj) as resp:
-                    status_code = resp.status
-                    resp_text = await resp.text()
-                if status_code == 200:
-                    logger.info(
-                        f"{pf}退款注销接口成功 order={order_no} 第{idx}/{len(blocks)}块 link={link_url}"
-                    )
-                else:
+    # 注销 URL 由用户配置：解析并固定到公网 IP（防 SSRF / DNS 重绑定）
+    try:
+        cancel_target = await resolve_public_target(cancel_url, "退款注销接口URL")
+    except ValueError as exc:
+        cancel_target = None
+        all_success = False
+        fail_detail = f"注销接口地址校验失败: {exc}"
+        logger.warning(f"{pf}退款注销接口地址非法 order={order_no}: {exc}")
+
+    if cancel_target is not None:
+        async with pinned_aiohttp_session(cancel_target, timeout=timeout_obj) as http_session:
+            for idx, block in enumerate(blocks, 1):
+                link_match = re.search(r'https?://\S+', block)
+                link_url = link_match.group(0) if link_match else ''
+                payload = {'delivery_content': block, 'link_url': link_url}
+                try:
+                    # 以 form-data（application/x-www-form-urlencoded）提交：data=dict
+                    async with http_session.post(
+                        cancel_url,
+                        data=payload,
+                        timeout=timeout_obj,
+                        allow_redirects=False,
+                    ) as resp:
+                        status_code = resp.status
+                        # 收到重定向抛出带中文提示的 ValueError：出于安全考虑不跟随
+                        ensure_not_redirected(
+                            status_code, resp.headers, "退款注销接口URL", request_url=cancel_url
+                        )
+                        # 响应体来自用户配置的外部接口：限制读取上限
+                        resp_text = await read_aiohttp_text_limited(
+                            resp, TEXT_RESPONSE_MAX_BYTES, encoding=resp.get_encoding()
+                        )
+                    if status_code == 200:
+                        logger.info(
+                            f"{pf}退款注销接口成功 order={order_no} 第{idx}/{len(blocks)}块 link={link_url}"
+                        )
+                    else:
+                        all_success = False
+                        fail_detail = f"第{idx}块返回HTTP {status_code}: {resp_text[:100]}"
+                        logger.warning(f"{pf}退款注销接口非200 order={order_no} {fail_detail}")
+                except (asyncio.TimeoutError, aiohttp.ClientError) as e:
                     all_success = False
-                    fail_detail = f"第{idx}块返回HTTP {status_code}: {resp_text[:100]}"
-                    logger.warning(f"{pf}退款注销接口非200 order={order_no} {fail_detail}")
-            except (asyncio.TimeoutError, aiohttp.ClientError) as e:
-                all_success = False
-                fail_detail = f"第{idx}块网络异常: {e}"
-                logger.warning(f"{pf}退款注销接口异常 order={order_no} {fail_detail}")
+                    fail_detail = f"第{idx}块网络异常: {e}"
+                    logger.warning(f"{pf}退款注销接口异常 order={order_no} {fail_detail}")
+                except ValueError as e:
+                    # 返回重定向（不跟随）或响应体超过大小限制：按失败记录，不中止其余发货内容块
+                    all_success = False
+                    fail_detail = f"第{idx}块响应被拒绝: {e}"
+                    logger.warning(f"{pf}退款注销接口响应被拒绝 order={order_no} {fail_detail}")
 
     # 3. 写回结果（短事务）
     async with async_session_maker() as session:
