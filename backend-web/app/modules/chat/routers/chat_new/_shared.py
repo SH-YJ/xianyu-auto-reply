@@ -1,15 +1,8 @@
 """
-在线聊天(新) API路由
+在线聊天(新) 路由共享辅助模块
 
-功能：
-1. 获取当前用户的账号列表（供前端选择）
-2. 连接/断开指定账号的IM
-3. 获取会话列表
-4. 获取聊天记录
-5. 获取已连接账号列表
-6. WebSocket接口，实时推送IM消息给前端
-
-与自动回复WebSocket隔离，使用独立的token和device_id
+提供 chat_new 各路由文件复用的工具：归属校验、昵称有效性过滤、
+IM 未连接统一响应（业务码 40091）等。
 """
 from __future__ import annotations
 
@@ -65,6 +58,29 @@ _SYSTEM_NICK_KEYWORDS = (
     "请添加", "请验收", "请确认", "确认收货", "交易成功", "等待买家", "等待卖家",
     "待付款", "待发货", "已发货", "自提信息", "评价",
 )
+
+# 业务码：IM 未连接（后端与前端约定，前端据此把账号标记为离线并停止自动重试）
+API_CODE_ACCOUNT_NOT_CONNECTED = 40091
+# 业务码：IM 流控（闲鱼网关限流 400600001）。前端据此进入冷却，避免自动加载反复触发
+API_CODE_IM_FLOW_CONTROL = 40092
+
+
+def account_not_connected_response() -> ApiResponse:
+    """IM 连接不存在或已断开时返回的统一响应（专用业务码 40091）。"""
+    return ApiResponse(
+        success=False,
+        code=API_CODE_ACCOUNT_NOT_CONNECTED,
+        message="账号未连接，请先连接",
+    )
+
+
+def im_flow_control_response() -> ApiResponse:
+    """闲鱼 IM 网关流控（400600001）时返回的统一响应（专用业务码 40092）。"""
+    return ApiResponse(
+        success=False,
+        code=API_CODE_IM_FLOW_CONTROL,
+        message="请求过于频繁，请稍后再试",
+    )
 
 
 

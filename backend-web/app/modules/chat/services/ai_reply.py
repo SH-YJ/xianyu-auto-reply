@@ -34,6 +34,9 @@ DEFAULT_AI_SETTINGS = {
     "manual_reply_ai_pause_enabled": False,
     "manual_reply_ai_pause_minutes": 10,
     "vision_enabled": False,
+    # 团购券 AI 客服开关：预注入默认开（风险低），工具调用默认关（灰度）
+    "agent_fact_injection_enabled": True,
+    "agent_tools_enabled": False,
 }
 
 
@@ -68,6 +71,11 @@ class AIReplySettingsService:
             1, min(1440, int(payload.get("manual_reply_ai_pause_minutes", 10) or 10))
         )
         payload["vision_enabled"] = bool(payload.get("vision_enabled", False))
+        # 团购券 agent 开关：旧数据无此字段时走默认值，保证向后兼容
+        payload["agent_fact_injection_enabled"] = bool(
+            payload.get("agent_fact_injection_enabled", True)
+        )
+        payload["agent_tools_enabled"] = bool(payload.get("agent_tools_enabled", False))
         return payload
 
     async def get_settings(self, account: XYAccount) -> dict:
@@ -117,6 +125,12 @@ class AIReplySettingsService:
             )
         if "vision_enabled" in payload:
             merged["vision_enabled"] = bool(payload.get("vision_enabled"))
+        if "agent_fact_injection_enabled" in payload:
+            merged["agent_fact_injection_enabled"] = bool(
+                payload.get("agent_fact_injection_enabled")
+            )
+        if "agent_tools_enabled" in payload:
+            merged["agent_tools_enabled"] = bool(payload.get("agent_tools_enabled"))
         if "manual_reply_ai_pause_minutes" in payload:
             merged["manual_reply_ai_pause_minutes"] = int(
                 payload.get("manual_reply_ai_pause_minutes") or 10

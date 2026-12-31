@@ -32,6 +32,8 @@ class XYCatalogItem(Base):
         Index("idx_cat_account_created_id", "account_id", "created_at", "id"),
         # 与卡券关联表按商品标识查询，模型建表与存量自检保持一致。
         Index("idx_item_id", "item_id"),
+        # 按绑定的团购券配置清理/查询商品（删除配置解绑时使用）。
+        Index("idx_cat_voucher_config_id", "voucher_config_id"),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True, comment="商品ID")
@@ -60,6 +62,9 @@ class XYCatalogItem(Base):
     ai_prompt: Mapped[str | None] = mapped_column(Text, comment="商品AI提示词")
     ai_reply_enabled: Mapped[bool] = mapped_column(
         Boolean, default=False, comment="是否开启该商品的AI回复"
+    )
+    voucher_config_id: Mapped[int | None] = mapped_column(
+        BigInteger, nullable=True, comment="绑定的团购券配置ID（xy_voucher_configs.id）"
     )
     message_notify_enabled: Mapped[bool] = mapped_column(
         Boolean, default=True, server_default="1", comment="是否允许该商品的消息通知"

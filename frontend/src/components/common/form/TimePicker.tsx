@@ -6,7 +6,7 @@
  * - 面板挂载到 body 并固定定位，空间不足时向上展开
  * - 值格式 HH:mm，空字符串表示未选择
  */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Clock3, X } from 'lucide-react'
 import { cn } from '@/utils/cn'
@@ -40,7 +40,13 @@ export function TimePicker({
   className,
 }: TimePickerProps) {
   const [isOpen, setIsOpen] = useState(false)
-  const [panelStyle, setPanelStyle] = useState<React.CSSProperties>({})
+  // 默认隐藏，展开前同步算好位置，避免未定位一帧撑开页面导致弹窗抖动
+  const [panelStyle, setPanelStyle] = useState<React.CSSProperties>({
+    position: 'fixed',
+    top: 0,
+    left: 0,
+    visibility: 'hidden',
+  })
   const selected = useMemo(() => parseTime(value), [value])
 
   const rootRef = useRef<HTMLDivElement>(null)
@@ -59,27 +65,34 @@ export function TimePicker({
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [isOpen])
 
+  // 按触发器位置计算固定定位面板，展开前同步调用避免首帧抖动
+  const computePanelStyle = useCallback((): React.CSSProperties => {
+    const trigger = triggerRef.current
+    if (!trigger) return { position: 'fixed', top: 0, left: 0, visibility: 'hidden' }
+    const rect = trigger.getBoundingClientRect()
+    const viewportPadding = 8
+    const spaceBelow = window.innerHeight - rect.bottom - viewportPadding
+    const spaceAbove = rect.top - viewportPadding
+    const openUp = spaceBelow < PANEL_HEIGHT && spaceAbove > spaceBelow
+    const width = Math.max(rect.width, PANEL_WIDTH)
+    const left = Math.min(rect.left, window.innerWidth - width - viewportPadding)
+
+    return {
+      position: 'fixed',
+      left: Math.max(viewportPadding, left),
+      width,
+      top: openUp ? undefined : rect.bottom + 4,
+      bottom: openUp ? window.innerHeight - rect.top + 4 : undefined,
+      zIndex: 9999,
+      visibility: 'visible',
+    }
+  }, [])
+
+  // 打开期间跟随滚动/窗口尺寸更新面板位置
   useEffect(() => {
     if (!isOpen) return
     const updatePosition = () => {
-      const trigger = triggerRef.current
-      if (!trigger) return
-      const rect = trigger.getBoundingClientRect()
-      const viewportPadding = 8
-      const spaceBelow = window.innerHeight - rect.bottom - viewportPadding
-      const spaceAbove = rect.top - viewportPadding
-      const openUp = spaceBelow < PANEL_HEIGHT && spaceAbove > spaceBelow
-      const width = Math.max(rect.width, PANEL_WIDTH)
-      const left = Math.min(rect.left, window.innerWidth - width - viewportPadding)
-
-      setPanelStyle({
-        position: 'fixed',
-        left: Math.max(viewportPadding, left),
-        width,
-        top: openUp ? undefined : rect.bottom + 4,
-        bottom: openUp ? window.innerHeight - rect.top + 4 : undefined,
-        zIndex: 9999,
-      })
+      setPanelStyle(computePanelStyle())
     }
 
     updatePosition()
@@ -89,7 +102,7 @@ export function TimePicker({
       window.removeEventListener('resize', updatePosition)
       window.removeEventListener('scroll', updatePosition, true)
     }
-  }, [isOpen])
+  }, [isOpen, computePanelStyle])
 
   const commit = (hour: number, minute: number) => {
     onChange(`${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`)
@@ -104,7 +117,14 @@ export function TimePicker({
         ref={triggerRef}
         type="button"
         disabled={disabled}
-        onClick={() => setIsOpen((v) => !v)}
+        onClick={() => {
+          if (isOpen) {
+            setIsOpen(false)
+          } else {
+            setPanelStyle(computePanelStyle())
+            setIsOpen(true)
+          }
+        }}
         className={cn(
           'input-ios flex items-center gap-2 text-left cursor-pointer',
           isOpen && 'border-blue-500 ring-1 ring-blue-500',

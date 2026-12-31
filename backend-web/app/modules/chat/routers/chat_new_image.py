@@ -18,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_db_session, require_permission
+from app.modules.chat.routers.chat_new._shared import account_not_connected_response
 from app.modules.chat.services.chat_new import get_im_session_manager
 from common.models import User, XYAccount
 from common.schemas.common import ApiResponse
@@ -74,7 +75,7 @@ async def send_image(
     manager = get_im_session_manager()
     client = manager.clients.get(account_id)
     if not client or not client.is_connected:
-        return ApiResponse(success=False, message="账号未连接，请先连接")
+        return account_not_connected_response()
 
     # 在读取文件和上传 CDN 前拒绝官方机器人，避免无效上传。
     try:

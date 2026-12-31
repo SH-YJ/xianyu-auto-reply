@@ -78,6 +78,13 @@ from common.models.scheduled_publish_record import ScheduledPublishRecord
 from common.models.scheduled_publish_trigger import ScheduledPublishTrigger
 from common.models.rbac import Role, RoleStatus, Permission, RolePermission, UserRoleLink
 from common.models.operation_log import XYOperationLog
+from common.models.xy_voucher_config import VoucherConfig
+from common.models.xy_voucher_store import VoucherStore
+from common.models.xy_voucher_product_store import VoucherProductStore
+from common.models.xy_voucher_package import VoucherPackage
+from common.models.xy_voucher_usage_rule import VoucherUsageRule
+from common.models.xy_faq import VoucherFaq
+from common.models.xy_faq_item import VoucherFaqItem
 
 __all__ = [
     "PromptTemplate",
@@ -164,4 +171,11 @@ __all__ = [
     "RolePermission",
     "UserRoleLink",
     "XYOperationLog",
+    "VoucherConfig",
+    "VoucherStore",
+    "VoucherProductStore",
+    "VoucherPackage",
+    "VoucherUsageRule",
+    "VoucherFaq",
+    "VoucherFaqItem",
 ]

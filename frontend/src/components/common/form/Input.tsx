@@ -106,7 +106,8 @@ const InputBase = forwardRef<HTMLInputElement, InputProps>(function InputBase(
     />
   )
 
-  const decorated = prefix || suffix || showClear || showCount ? (
+  // 始终基于静态 props（如 allowClear）决定是否包裹 span，避免 value 在空/非空间切换时卸载重建 <input> 导致失焦
+  const decorated = prefix || suffix || allowClear || showCount ? (
     <span className={cn('relative block w-full', wrapperClassName)}>
       {prefix && (
         <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400">

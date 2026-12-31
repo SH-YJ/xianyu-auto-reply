@@ -373,9 +373,13 @@ class ImTransportMixin:
                     }
                     await self._send_raw(heartbeat)
                 except Exception as e:
+                    # 心跳发送失败说明底层连接已不可用（如 TCP 半开），必须同步
+                    # 连接标志，否则 is_connected 会继续谎报在线，
+                    # 账号列表显示已连接但所有会话请求都报「账号未连接」。
                     logger.warning(
-                        f"【{self.account_id}】心跳发送失败: {e}"
+                        f"【{self.account_id}】心跳发送失败，标记连接断开: {e}"
                     )
+                    self._connected = False
                     break
         except asyncio.CancelledError:
             pass

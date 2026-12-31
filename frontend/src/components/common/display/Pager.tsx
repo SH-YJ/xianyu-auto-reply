@@ -124,13 +124,14 @@ export function Pager({
         {onPageSizeChange && (
           <>
             <span className="whitespace-nowrap">每页</span>
-            {/* Select 默认 py-2（约 36px），这里压到 32px 与翻页按钮齐平 */}
+            {/* Select 默认 py-2（约 36px），这里压到 32px 与翻页按钮齐平；pageSize 必选，不允许清空 */}
             <Select
               className="w-[72px] [&>button]:h-8 [&>button]:px-2 [&>button]:py-0"
               value={String(pageSize)}
               onChange={(value) => onPageSizeChange(Number(value))}
               options={pageSizeOptions.map((size) => ({ value: String(size), label: String(size) }))}
               disabled={loading}
+              allowClear={false}
             />
             <span className="whitespace-nowrap">条</span>
             <span className="hidden select-none text-slate-300 sm:inline dark:text-slate-600">·</span>

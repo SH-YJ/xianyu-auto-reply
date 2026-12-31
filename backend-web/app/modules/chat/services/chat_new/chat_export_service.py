@@ -465,6 +465,34 @@ class ChatExportService:
 
     # -------------------- 会话发现 --------------------
 
+    @staticmethod
+    def _conversation_cutoff(
+        context: _ExportContext, cid: str, buyer_id: str
+    ) -> int | None:
+        """会话的购买前截断时间：chat 与 buyer 两 key 截断时间的最小值
+
+        同一买家在该商品下有多单时，"购买前"以最早一单为准；chat/buyer 两路
+        key 都存在时取更早的，保证发现阶段与拉取阶段的判定一致。
+        无任何订单记录时返回 None（不截断）。
+        """
+        cutoffs = [v for key in (f"chat:{cid}", f"buyer:{buyer_id}" if buyer_id else None)
+                   if key and (v := context.cutoff_map.get(key)) is not None]
+        return min(cutoffs) if cutoffs else None
+
+    @staticmethod
+    def _order_info_for(
+        context: _ExportContext, cid: str, buyer_id: str
+    ) -> _OrderInfo | None:
+        """展示用订单信息：与截断判定同一 min 规则，取最早下单的那一单
+
+        chat/buyer 两 key 都有订单时返回 placed_ms 更早的条目，与
+        "购买前 = 最早一单之前"的截断语义一致（仅 chat 优先的旧取法会
+        展示较晚订单）。无任何订单记录时返回 None。
+        """
+        infos = [info for key in (f"chat:{cid}", f"buyer:{buyer_id}" if buyer_id else None)
+                 if key and (info := context.order_map.get(key)) is not None]
+        return min(infos, key=lambda info: info.placed_ms) if infos else None
+
     async def _discover_conversations(
         self,
         client: GoofishImClient,
@@ -477,6 +505,9 @@ class ChatExportService:
         IM 会话列表按最后消息时间倒序分页，最后消息时间早于 start_ms 的会话
         不可能有目标时间段内的消息，停止翻页。
 
+        买家最早下单时间（chat/buyer 两 key 取 min）不晚于 start_ms 的会话，
+        窗口内只可能有购买后消息，在发现阶段直接排除，不进入逐会话拉取队列。
+
         Returns:
             (会话列表, 覆盖提示)：会话较多命中翻页上限时提示可能未全覆盖。
         """
@@ -487,9 +518,14 @@ class ChatExportService:
         # 1) 订单表中的会话（零 IM 成本）：买家信息可从订单上下文取到
         for chat_id in context.order_chat_ids:
             info = context.order_map.get(f"chat:{chat_id}")
+            buyer_id = info.buyer_id if info else ""
+            # 窗口起点不早于最早下单时间：窗口内只可能有购买后消息，不纳入
+            cutoff = self._conversation_cutoff(context, chat_id, buyer_id)
+            if cutoff is not None and cutoff <= start_ms:
+                continue
             found[chat_id] = {
                 "cid": chat_id,
-                "otherUserId": info.buyer_id if info else "",
+                "otherUserId": buyer_id,
                 "otherUserName": "",
                 "hasOrder": True,
             }
@@ -521,15 +557,25 @@ class ChatExportService:
                 if info.get("lastMessageTime", 0) and info["lastMessageTime"] < start_ms:
                     continue
                 cid = info["cid"]
+                other_user_id = info.get("otherUserId") or ""
+                # 窗口起点不早于最早下单时间：窗口内只可能有购买后消息，
+                # 拉取阶段也会被剔除，直接不纳入。订单路径只按 chat key
+                # 保留的会话（订单行缺买家ID），此处以 IM 解析出的会话对方
+                # 身份重判：命中则从 found 中对称剔除，避免 fetch 阶段按
+                # chat key 截断漏掉该买家的购买后消息过滤
+                cutoff = self._conversation_cutoff(context, cid, other_user_id)
+                if cutoff is not None and cutoff <= start_ms:
+                    found.pop(cid, None)
+                    continue
                 existing = found.get(cid)
                 if existing:
                     # 订单会话：用 IM 数据补全买家ID/昵称
-                    existing["otherUserId"] = existing["otherUserId"] or info.get("otherUserId") or ""
+                    existing["otherUserId"] = existing["otherUserId"] or other_user_id
                     existing["otherUserName"] = info.get("otherUserName") or ""
                 else:
                     found[cid] = {
                         "cid": cid,
-                        "otherUserId": info.get("otherUserId") or "",
+                        "otherUserId": other_user_id,
                         "otherUserName": info.get("otherUserName") or "",
                         "hasOrder": False,
                     }
@@ -576,13 +622,11 @@ class ChatExportService:
 
         cid = conv["cid"]
         buyer_id = conv.get("otherUserId") or ""
-        # 截断时间：买家在该商品的最早下单时间（无订单则不截断）
-        cutoff = context.cutoff_map.get(f"chat:{cid}")
-        if cutoff is None and buyer_id:
-            cutoff = context.cutoff_map.get(f"buyer:{buyer_id}")
-        order_info = context.order_map.get(f"chat:{cid}") or (
-            context.order_map.get(f"buyer:{buyer_id}") if buyer_id else None
-        )
+        # 截断时间：chat/buyer 两 key 取最早下单时间（与发现阶段预过滤同一判定；
+        # 无订单则不截断）。同一买家多单时取最早一单，避免截断点取到较晚订单
+        cutoff = self._conversation_cutoff(context, cid, buyer_id)
+        # 展示用订单：与截断同一 min 规则（最早下单的那一单）
+        order_info = self._order_info_for(context, cid, buyer_id)
         # 下单时间早于窗口起点：窗口内全是购买后的消息，无需发起任何 IM 请求
         if cutoff and cutoff <= start_ms:
             summary = {
@@ -662,11 +706,12 @@ class ChatExportService:
             next_cursor = body.get("nextCursor")
             if not next_cursor:
                 break
-            # 提前停止：本页最旧消息已早于窗口起点或截断点，无需继续翻页
+            # 提前停止：本页最旧消息已早于窗口起点，无需继续翻页。
+            # 翻页从 end_ms 往回进行，导出目标是 [start_ms, 截断点) 的购买前
+            # 消息，唯一的正确早停条件是"已越过窗口起点"；购买边界（cutoff）
+            # 不能作为早停条件——[start_ms, cutoff) 恰是全部目标数据，cutoff
+            # 的职责仅限行级过滤（msg_time >= cutoff 剔除）与零请求跳过
             if oldest_ms and oldest_ms <= start_ms:
-                reached_window_start = True
-                break
-            if oldest_ms and cutoff and oldest_ms <= cutoff:
                 reached_window_start = True
                 break
             cursor = int(next_cursor)
@@ -780,10 +825,8 @@ class ChatExportService:
                 content = f"[图片] {urls}" if urls else "[图片]"
             elif r["type"] not in ("text", "system"):
                 content = f"[{r['type']}] {content}" if content else f"[{r['type']}]"
-            # 该会话/买家对应的订单信息（购买前截断的那一单）
-            order = context.order_map.get(f"chat:{r['cid']}") or (
-                context.order_map.get(f"buyer:{r['buyerId']}") if r["buyerId"] else None
-            )
+            # 该会话/买家对应的订单信息（购买前截断的那一单，min 规则）
+            order = self._order_info_for(context, r["cid"], r["buyerId"])
             msg_rows.append([
                 r["buyerName"],
                 r["buyerId"],

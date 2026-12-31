@@ -37,6 +37,7 @@ import {
   Settings2,
   Shield,
   ShoppingCart,
+  SlidersHorizontal,
   Star,
   Store,
   Tags,
@@ -142,6 +143,9 @@ export const SUB_MENU_PARENT_MAP: Record<string, string> = {
   'distribution-agent-orders': 'distribution',
   'distribution-dealers': 'distribution',
   'distribution-sub-dealers': 'distribution',
+  'voucher-configs': 'voucher-ai',
+  'voucher-stores': 'voucher-ai',
+  'voucher-faqs': 'voucher-ai',
 }
 
 /** 判断某个子菜单项是否可见（父模块授权时全部子菜单可见）。 */
@@ -217,6 +221,16 @@ export const mainNavItems: NavEntry[] = [
   { key: 'online-chat-new', icon: MessageSquare, label: '在线聊天', path: '/online-chat-new' },
   { key: 'items', icon: Package, label: '商品管理', path: '/items' },
   { key: 'group-buy-codes', icon: QrCode, label: '团购券码', path: '/group-buy-codes' },
+  {
+    key: 'voucher-ai',
+    icon: Ticket,
+    label: 'AI客服配置',
+    children: [
+      { key: 'voucher-configs', icon: SlidersHorizontal, label: '团购券配置', path: '/voucher-configs' },
+      { key: 'voucher-stores', icon: Store, label: '门店管理', path: '/voucher-stores' },
+      { key: 'voucher-faqs', icon: MessageSquarePlus, label: 'FAQ 管理', path: '/voucher-faqs' },
+    ],
+  },
   { key: 'cards', icon: Ticket, label: '卡券管理', path: '/cards' },
   { key: 'orders', icon: ShoppingCart, label: '订单管理', path: '/orders' },
   {

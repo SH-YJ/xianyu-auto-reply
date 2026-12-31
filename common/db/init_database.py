@@ -46,6 +46,7 @@ from common.db.schemas.rbac_schema import (
 )
 from common.db.schemas.scheduled_publish_rule_schema import ensure_scheduled_publish_rule_schema
 from common.db.schemas.payment_schema import ensure_payment_schema
+from common.db.schemas.voucher_schema import FAQ_TABLES_DDL, VOUCHER_TABLES_DDL, ensure_voucher_schema
 from common.db.session import async_engine, async_session_maker
 from common.utils.temporal.time_utils import get_beijing_now_naive
 from common.utils.crypto.security import (
@@ -749,6 +750,7 @@ class DatabaseInitializer:
                 want_count INT NOT NULL DEFAULT 0 COMMENT '想要人数（从平台商品标签解析）',
                 ai_prompt TEXT COMMENT '商品AI提示词',
                 ai_reply_enabled TINYINT(1) DEFAULT 0 COMMENT '是否开启该商品的AI回复',
+                voucher_config_id BIGINT DEFAULT NULL COMMENT '绑定的团购券配置ID（xy_voucher_configs.id）',
                 message_notify_enabled TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否允许该商品的消息通知',
                 is_rebate_link TINYINT(1) NOT NULL DEFAULT 0 COMMENT '是否为返利链接商品，直拍也触发默认回复且下单后自动取消订单',
                 item_status VARCHAR(20) NOT NULL DEFAULT 'on_sale' COMMENT '本地在售状态：on_sale-在售，off_shelf-已下架',
@@ -759,6 +761,7 @@ class DatabaseInitializer:
                 INDEX idx_owner_id (owner_id),
                 INDEX idx_account_id (account_id),
                 INDEX idx_item_id (item_id),
+                INDEX idx_cat_voucher_config_id (voucher_config_id),
                 INDEX idx_cat_account_item (account_id, item_id),
                 INDEX idx_cat_owner_created (owner_id, created_at)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='商品目录表';
@@ -2184,6 +2187,59 @@ class DatabaseInitializer:
                 INDEX idx_prompt_template_owner_updated (owner_id, updated_at)
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='商品AI提示词模板';
         """,
+
+        # 56. 团购券门店表
+        "xy_voucher_stores": """
+            CREATE TABLE IF NOT EXISTS xy_voucher_stores (
+                id BIGINT PRIMARY KEY AUTO_INCREMENT COMMENT '门店ID',
+                brand VARCHAR(120) NOT NULL COMMENT '品牌名称',
+                city VARCHAR(64) NOT NULL COMMENT '门店所在城市',
+                store_name VARCHAR(200) NOT NULL COMMENT '门店名称',
+                aliases JSON DEFAULT NULL COMMENT '门店别名列表（用于模糊匹配）',
+                address VARCHAR(500) DEFAULT NULL COMMENT '门店详细地址',
+                status VARCHAR(20) NOT NULL DEFAULT 'active' COMMENT '状态：active-营业中，inactive-停用',
+                owner_id BIGINT NOT NULL COMMENT '所属用户ID',
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+                INDEX idx_voucher_store_city (city),
+                INDEX idx_voucher_store_brand (brand)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='团购券适用门店表';
+        """,
+
+        # 57. 团购券配置-门店关联表
+        "xy_voucher_product_stores": VOUCHER_TABLES_DDL["xy_voucher_product_stores"],
+
+        # 58. 团购券套餐表
+        "xy_voucher_packages": VOUCHER_TABLES_DDL["xy_voucher_packages"],
+
+        # 59. 团购券使用规则表
+        "xy_voucher_usage_rules": VOUCHER_TABLES_DDL["xy_voucher_usage_rules"],
+
+        # 60. 团购券FAQ表
+        "xy_faq": """
+            CREATE TABLE IF NOT EXISTS xy_faq (
+                id BIGINT PRIMARY KEY AUTO_INCREMENT COMMENT 'FAQ ID',
+                owner_id BIGINT DEFAULT NULL COMMENT '所属用户ID（NULL=通用FAQ，所有用户可用，仅管理员维护）',
+                intent_code VARCHAR(64) NOT NULL COMMENT '意图分类码（STORE_QUERY/PRICE_QUERY/USAGE_RULE_QUERY 等）',
+                canonical_question TEXT NOT NULL COMMENT '标准问题',
+                variants JSON DEFAULT NULL COMMENT '问题变体列表（用于匹配）',
+                answer_template TEXT NOT NULL COMMENT '答案模板',
+                required_data TEXT DEFAULT NULL COMMENT '回答所需数据说明（如需调用哪个工具）',
+                review_status VARCHAR(20) NOT NULL DEFAULT 'pending' COMMENT '审核状态：pending-待审核，approved-已通过',
+                source_message_ids JSON DEFAULT NULL COMMENT '来源消息ID列表（审计用）',
+                enabled TINYINT(1) NOT NULL DEFAULT 1 COMMENT '是否启用',
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+                INDEX idx_faq_intent_code (intent_code),
+                INDEX idx_faq_owner_id (owner_id)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='团购券FAQ表';
+        """,
+
+        # 61. 团购券FAQ-商品关联表（多商品共享 FAQ）
+        "xy_faq_items": FAQ_TABLES_DDL["xy_faq_items"],
+
+        # 62. 团购券配置表
+        "xy_voucher_configs": VOUCHER_TABLES_DDL["xy_voucher_configs"],
     }
     
     # 字段迁移定义：表名 -> [(字段名, 字段定义, 在哪个字段后面)]
@@ -2505,6 +2561,10 @@ class DatabaseInitializer:
                     # 商品自动上架规则表独立幂等迁移，避免依赖旧版本 DDL 顺序。
                     async with ddl_connection() as conn:
                         await ensure_item_auto_relist_schema(conn)
+
+                    # 团购券配置主表与子表 config_id 结构迁移（旧 item_id 结构幂等迁移）。
+                    async with ddl_connection() as conn:
+                        await ensure_voucher_schema(conn)
 
                     # RBAC 权限表结构与用户角色枚举自检，缺失时必须阻止带病启动。
                     async with ddl_connection() as conn:

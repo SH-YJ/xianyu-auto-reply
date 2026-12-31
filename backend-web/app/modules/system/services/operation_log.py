@@ -28,6 +28,7 @@ PATH_MODULE_RULES: tuple[tuple[str, str], ...] = (
     ("/api/v1/product-publish", "product-publish"),
     ("/api/v1/product-monitor", "product-monitor"),
     ("/api/v1/group-buy-codes", "group-buy-codes"),
+    ("/api/v1/voucher", "items"),
     ("/api/v1/online-chat", "online-chat-new"),
     ("/api/v1/chat-new", "online-chat-new"),
     ("/api/v1/default-replies", "online-chat-new"),

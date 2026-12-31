@@ -1075,7 +1075,7 @@ export function Accounts() {
                 ? 'bg-red-100 text-red-700 hover:bg-red-200 dark:bg-red-900/30 dark:text-red-300 dark:hover:bg-red-900/50'
                 : 'bg-slate-100 text-slate-400 hover:bg-slate-200 dark:bg-slate-700 dark:text-slate-500 dark:hover:bg-slate-600'
             }`}
-            title={`已下单用户禁止AI回复：${account.ai_reply_block_ordered_users ? '已开启（点击关闭）对已下单用户不使用AI回复' : '已关闭（点击开启）'}`}
+            title={`已下单用户禁止AI回复：${account.ai_reply_block_ordered_users ? '已开启（点击关闭）买家存在有效进行中订单（待发货/已发货/退款中）时禁用AI回复；交易成功、待付款、关闭或退款后恢复' : '已关闭（点击开启）'}`}
           >
             <Ban className="w-3.5 h-3.5" />
             <span>已购禁AI</span>

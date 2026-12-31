@@ -21,7 +21,19 @@ export function mergeMessages(latest: ChatMessage[], existing: ChatMessage[]): C
   const unidentified = new Set<ChatMessage>()
   for (const message of [...latest, ...existing]) {
     if (message.messageId) {
-      if (!identified.has(message.messageId)) identified.set(message.messageId, message)
+      const stored = identified.get(message.messageId)
+      if (!stored) {
+        identified.set(message.messageId, message)
+      } else if (!stored.cardView && message.cardView) {
+        // 交易卡片视角标注保留：cardView 来自 bizTag.taskName 尾部（senderUserId
+        // 不可靠），且只有实时推送路径的报文带 bizTag，HTTP 历史接口的 extension
+        // 可能拿不到（cardView 为 null/undefined）。同 ID 消息「先到先得」时，
+        // 若先到的版本（如历史覆盖）丢了 cardView 而后到的版本（实时推送）有值，
+        // 只回补 cardView 字段，其余字段仍按原优先级，避免合并后卡片归属翻回左对齐。
+        // 类型上 cardView 仅可能为 'seller' | 'buyer' | null | undefined，
+        // 这两个判空条件恰好筛出「无值」与「有值」两种状态。
+        identified.set(message.messageId, { ...stored, cardView: message.cardView })
+      }
     } else {
       unidentified.add(message)
     }

@@ -16,7 +16,7 @@ from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 from typing import Any, Dict, Optional, Set
 
 from loguru import logger
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
@@ -29,6 +29,7 @@ from common.models.xy_catalog_item import XYCatalogItem
 from common.models.default_reply import DefaultReply
 from common.models.card import Card
 from common.models.item_auto_relist_rule import ItemAutoRelistRule
+from common.models.xy_faq_item import VoucherFaqItem
 
 
 async def update_item_shelf_status(
@@ -1335,6 +1336,113 @@ class ItemService:
             return None
         return self._serialize_item(item, account_id)
 
+    async def update_item_ai_settings(
+        self,
+        account: XYAccount,
+        item_id: str,
+        *,
+        ai_prompt: str,
+        ai_reply_enabled: bool,
+        voucher_config_id: int | None,
+        faq_ids: list[int] | None = None,
+    ) -> bool:
+        """商品 AI 设置组合写入（ai_prompt / ai_reply_enabled / voucher_config_id / FAQ 关联同一事务提交）。
+
+        - 商品按 owner_id + account_pk + item_id 定位（与 update_item 一致），不存在返回 False
+        - voucher_config_id 作用于同一 owner 下同一 item_id 的所有目录行，避免多行残留不一致
+        - faq_ids 为 None 时不修改 FAQ 关联；列表（含空列表）按「全量替换」写入
+          xy_faq_items（owner_id=商品所属 owner，item_id），多个商品可共享同一 FAQ
+        - 任一写入失败整体回滚，不留下「提示词已改但绑定未生效」的半更新状态
+        """
+        stmt = (
+            select(XYCatalogItem)
+            .where(
+                XYCatalogItem.owner_id == account.owner_id,
+                XYCatalogItem.account_pk == account.id,
+                XYCatalogItem.item_id == item_id,
+            )
+        )
+        result = await self.session.execute(stmt)
+        item = result.scalars().first()
+        if not item:
+            return False
+        try:
+            item.ai_prompt = ai_prompt
+            item.ai_reply_enabled = ai_reply_enabled
+            await self.session.flush()
+            await self.session.execute(
+                update(XYCatalogItem)
+                .where(
+                    XYCatalogItem.owner_id == account.owner_id,
+                    XYCatalogItem.item_id == item_id,
+                )
+                .values(voucher_config_id=voucher_config_id)
+            )
+            if faq_ids is not None:
+                await self.session.execute(
+                    delete(VoucherFaqItem).where(
+                        VoucherFaqItem.owner_id == account.owner_id,
+                        VoucherFaqItem.item_id == item_id,
+                    )
+                )
+                seen: set[int] = set()
+                for faq_id in faq_ids:
+                    normalized = int(faq_id)
+                    if normalized in seen:
+                        continue
+                    seen.add(normalized)
+                    self.session.add(
+                        VoucherFaqItem(
+                            owner_id=account.owner_id,
+                            item_id=item_id,
+                            faq_id=normalized,
+                        )
+                    )
+            await self.session.commit()
+        except Exception:
+            await self.session.rollback()
+            raise
+        return True
+
+    async def bind_voucher_config(
+        self, account: XYAccount, item_id: str, voucher_config_id: int | None
+    ) -> bool:
+        """绑定/解绑商品到团购券配置（兼容保留的内部方法，新代码请使用 update_item_ai_settings）。
+
+        该列不走通用 update_item 白名单，只能经受控入口（ai-prompt 归属校验后）写入。
+        绑定/解绑作用于同一 owner 下同一 item_id 的所有目录行，避免多行残留不一致的
+        配置导致 AI 引擎解析结果漂移。
+
+        Args:
+            account: 已校验归属的账号
+            item_id: 闲鱼商品ID
+            voucher_config_id: 团购券配置ID；None 表示解除绑定
+
+        Returns:
+            True 表示命中并更新了该 owner 下的商品目录行。
+        """
+        exists_stmt = (
+            select(XYCatalogItem.id)
+            .where(
+                XYCatalogItem.owner_id == account.owner_id,
+                XYCatalogItem.item_id == item_id,
+            )
+            .limit(1)
+        )
+        if (await self.session.execute(exists_stmt)).scalar_one_or_none() is None:
+            return False
+        # 不依赖 rowcount 判断成功：同值重复保存时 MySQL 受影响行数可能为 0
+        await self.session.execute(
+            update(XYCatalogItem)
+            .where(
+                XYCatalogItem.owner_id == account.owner_id,
+                XYCatalogItem.item_id == item_id,
+            )
+            .values(voucher_config_id=voucher_config_id)
+        )
+        await self.session.commit()
+        return True
+
     async def update_item(self, account: XYAccount, item_id: str, data: dict) -> bool:
         """更新商品信息"""
         from sqlalchemy.orm.attributes import flag_modified
@@ -1397,6 +1505,10 @@ class ItemService:
             # 不接受通用更新接口手动修改，避免与平台实际规格数据不一致
             elif key == 'is_multi_spec':
                 logger.info(f"忽略只读字段 is_multi_spec 的更新请求: {value}")
+            # voucher_config_id 只能在 AI 设置接口完成归属校验后经 bind_voucher_config 写入，
+            # 通用更新入口直接忽略，避免绕过校验或落入 metadata 造成困惑
+            elif key == 'voucher_config_id':
+                logger.info(f"忽略受控字段 voucher_config_id 的通用更新请求: {value}")
             # 其他字段直接存储到metadata（metadata为空时先初始化，避免首次设置被静默丢弃）
             else:
                 if item.metadata_json is None:
@@ -1415,7 +1527,11 @@ class ItemService:
         return True
 
     async def delete_item(self, account: XYAccount, item_id: str) -> bool:
-        """删除商品（同时删除关联表记录）"""
+        """删除商品（同时删除关联表记录）。
+
+        当同一 owner_id + item_id 已无剩余商品目录行时，在同一事务内清理该商品绑定的
+        FAQ 关联（xy_faq_items）；若还有其他目录行（同 owner 多账号）则保留。
+        """
         from loguru import logger
         from common.services.cards.card_matcher import CardMatcher
         
@@ -1439,6 +1555,25 @@ class ItemService:
             logger.info(f"删除商品 {item_id} 的 {rel_count} 条卡券关联记录")
         
         await self.session.delete(item)
+        # flush 后再统计同 owner 同 item 的剩余目录行：仅最后一行删除时才清理 FAQ 关联
+        await self.session.flush()
+        remaining = (
+            await self.session.execute(
+                select(XYCatalogItem.id)
+                .where(
+                    XYCatalogItem.owner_id == account.owner_id,
+                    XYCatalogItem.item_id == item_id,
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if remaining is None:
+            await self.session.execute(
+                delete(VoucherFaqItem).where(
+                    VoucherFaqItem.owner_id == account.owner_id,
+                    VoucherFaqItem.item_id == item_id,
+                )
+            )
         await self.session.commit()
         return True
 
@@ -1492,8 +1627,29 @@ class ItemService:
         rel_count = await matcher.delete_relations_by_item_id(item_id)
         if rel_count > 0:
             logger.info(f"删除孤儿商品 {item_id} 的 {rel_count} 条卡券关联记录")
+        affected_owner_items = {(it.owner_id, it.item_id) for it in items}
         for it in items:
             await self.session.delete(it)
+        await self.session.flush()
+        # 对涉及的每个 (owner_id, item_id)：无剩余目录行时清理 FAQ 关联
+        for owner_id, owner_item_id in affected_owner_items:
+            remaining = (
+                await self.session.execute(
+                    select(XYCatalogItem.id)
+                    .where(
+                        XYCatalogItem.owner_id == owner_id,
+                        XYCatalogItem.item_id == owner_item_id,
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if remaining is None:
+                await self.session.execute(
+                    delete(VoucherFaqItem).where(
+                        VoucherFaqItem.owner_id == owner_id,
+                        VoucherFaqItem.item_id == owner_item_id,
+                    )
+                )
         await self.session.commit()
         logger.info(f"已删除孤儿商品 {item_id}（所属账号已不存在），共 {len(items)} 条记录")
         return "ok"
@@ -1580,6 +1736,7 @@ class ItemService:
             "ai_prompt": item.ai_prompt or "",
             "has_ai_prompt": bool(item.ai_prompt),
             "ai_reply_enabled": bool(item.ai_reply_enabled),
+            "voucher_config_id": item.voucher_config_id,
             # 商品消息通知开关：关闭后该商品的新消息不再推送外部通知
             "message_notify_enabled": item.message_notify_enabled is not False,
             # 返利链接商品：直拍（已拍下待付款）也触发默认回复

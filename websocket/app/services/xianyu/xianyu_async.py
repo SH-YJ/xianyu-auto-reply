@@ -2914,9 +2914,23 @@ class XianyuAsync:
                         static_root = Path.cwd() / static_root
                 else:
                     static_root = Path(__file__).resolve().parent.parent.parent.parent.parent / "backend-web" / "static"
-                
+
                 relative_path = image_url.lstrip('/').replace('static/', '', 1)
-                local_image_path = str(static_root / relative_path)
+                # 路径穿越防护：resolve 后必须仍在静态根目录内。
+                # image_url 可能来自外部输入（AI 回复/消息内容），../ 组合可
+                # 指向 static_root 之外的任意文件，必须拒绝
+                resolved_image_path = (static_root / relative_path).resolve()
+                if not resolved_image_path.is_relative_to(static_root.resolve()):
+                    logger.error(
+                        f"【{self.cookie_id}】图片路径越界，拒绝发送: {image_url}"
+                    )
+                    return {
+                        "success": False,
+                        "mode": "image",
+                        "image_url": image_url,
+                        "error_message": "图片路径非法",
+                    }
+                local_image_path = str(resolved_image_path)
                 
                 logger.info(f"【{self.cookie_id}】静态文件根目录: {static_root}")
                 logger.info(f"【{self.cookie_id}】本地图片路径: {local_image_path}")

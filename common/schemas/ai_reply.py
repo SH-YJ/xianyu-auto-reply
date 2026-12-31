@@ -18,6 +18,11 @@ class AIReplySettings(BaseModel):
     manual_reply_ai_pause_minutes: int = Field(default=10, ge=1, le=1440)
     # 视觉识别：开启后买家发来的图片会传给支持视觉的模型看图回复
     vision_enabled: bool = False
+    # 团购券 AI 客服开关：
+    # - 事实预注入默认开启（只读查库拼进 prompt，风险低）
+    # - 工具调用默认关闭（function calling 灰度放量用）
+    agent_fact_injection_enabled: bool = True
+    agent_tools_enabled: bool = False
 
 
 class AIReplySettingsUpdate(BaseModel):
@@ -37,6 +42,8 @@ class AIReplySettingsUpdate(BaseModel):
     # FastAPI 422（非统一 200 格式）。取值范围统一由 service 层 clamp 到 1-1440。
     manual_reply_ai_pause_minutes: int | None = None
     vision_enabled: bool | None = None
+    agent_fact_injection_enabled: bool | None = None
+    agent_tools_enabled: bool | None = None
 
 
 class AIModelListRequest(BaseModel):

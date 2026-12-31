@@ -82,6 +82,7 @@ from app.modules.orders.routers import (
     refund_cancel,
 )
 from app.modules.items.routers import items, selectable_items
+from app.modules.items.routers.voucher import router as voucher_router
 from app.modules.analytics.router import router as data_analysis_router
 from app.modules.payments.router import router as payment_router
 from app.modules.notifications.routers import email_logs, feishu_bot, notifications
@@ -149,6 +150,7 @@ api_router.include_router(external_publish.router, tags=["公开商品发布"]) 
 api_router.include_router(keywords.router, prefix="/keywords-with-item-id", tags=["关键词管理"])
 api_router.include_router(cards.router, prefix="/cards", tags=["卡券管理"])
 api_router.include_router(group_buy_codes.router, tags=["团购券码"])  # 已定义prefix="/group-buy-codes"
+api_router.include_router(voucher_router, tags=["AI客服配置"])  # voucher子域各路由已自带 /voucher/* 前缀
 api_router.include_router(distribution.router, prefix="/distribution", tags=["分销管理"])
 api_router.include_router(card_dock.router, tags=["分销卡券"])  # 已定义prefix="/card-dock"
 api_router.include_router(payment_router, tags=["支付管理"])  # 已定义prefix="/payment"

@@ -120,6 +120,19 @@ class AutoReplyService:
         "external_contact": 20,
         "text": 10,
     }
+
+    # "已下单用户禁止AI回复"判定：以下订单状态不计入「进行中/未完结的有效订单」，
+    # 不触发 AI 回复拦截。其余状态（含未识别的未知状态）一律按保守策略视为
+    # 进行中并拦截 AI 回复。
+    AI_BLOCK_NON_BLOCKING_ORDER_STATUSES = frozenset({
+        # 无效状态：待付款、关闭/取消、已退款（含历史中文状态）
+        "pending_payment", "待付款",
+        "cancelled", "已关闭", "closed", "交易关闭",
+        "refunded", "退款成功", "已退款", "退款关闭",
+        # 已完结状态：交易成功/已完成（首单完结后允许 AI 正常回复）
+        # 注意："已发货" 仍为进行中状态，不在此集合内
+        "completed", "交易成功", "已完成",
+    })
     
     def __init__(self, cookie_id: str, xianyu_instance):
         """
@@ -1183,6 +1196,15 @@ class AutoReplyService:
                 logger.info(
                     f"【{self.cookie_id}】闲鱼客服消息，跳过通知: "
                     f"{send_user_name}({send_user_id})"
+                )
+                return
+
+            # 没有商品ID的消息（无归属商品，如页面外的系统类推送）不推送通知，
+            # 避免收到「商品ID: 未知」这类噪音通知
+            if not item_id:
+                logger.info(
+                    f"【{self.cookie_id}】消息无商品ID，跳过通知发送: "
+                    f"{send_user_name}: {str(send_message)[:50]}"
                 )
                 return
 
@@ -2410,6 +2432,29 @@ class AutoReplyService:
                 lines.append(f"单规格库存：{_qty_text(qty)}")
         return "\n".join(lines)
 
+    # AI 回复文本中不允许出现的内部控制前缀：这些前缀是关键词/默认回复机制的
+    # 发送协议（图片指令、多段分隔），仅限系统内部生成。AI 回复文本源自模型输出
+    # （外部输入），若模型输出以这些前缀开头（无论提示注入还是幻觉），会被下游
+    # 当作发送协议执行（触发图片上传/发送），必须丢弃
+    _AI_REPLY_FORBIDDEN_PREFIXES = ("__IMAGE_SEND__", "######")
+
+    def _sanitize_ai_reply(self, reply: str) -> Optional[str]:
+        """过滤 AI 回复中的内部控制前缀。
+
+        以控制前缀开头的 AI 回复整条丢弃并返回 None（宁可放弃回复，
+        也不把控制协议文本发给买家或触发图片发送动作）。
+        """
+        if not reply:
+            return None
+        stripped = reply.lstrip()
+        for prefix in self._AI_REPLY_FORBIDDEN_PREFIXES:
+            if stripped.startswith(prefix):
+                logger.warning(
+                    f"【{self.cookie_id}】AI回复包含内部控制前缀 {prefix}，已丢弃（疑似提示注入）: {reply[:60]}"
+                )
+                return None
+        return reply
+
     async def get_ai_reply(
         self,
         session: AsyncSession,
@@ -2440,12 +2485,38 @@ class AutoReplyService:
             if not account:
                 return None
             
-            # 【新增】检查是否开启"已下单用户禁止AI回复"开关
-            if account.ai_reply_block_ordered_users:
-                # 检查该买家是否在订单表中有订单记录
-                has_orders = await self._check_user_has_orders(session, send_user_id)
-                if has_orders:
-                    logger.info(f"【{self.cookie_id}】用户 {send_user_id} 已下单，跳过AI回复（ai_reply_block_ordered_users=True）")
+            # 检查是否开启"已下单用户禁止AI回复"开关：
+            # 仅当买家在当前账号存在进行中/未完结的有效订单时跳过 AI 回复，
+            # 订单全部完结（交易成功/已完成）或无效（待付款/关闭/退款）后恢复 AI 回复
+            # 开关值实时查询当前 session，避免 _account 长期缓存导致管理端开关变更不生效；
+            # 查询无账号行或异常时回退缓存值，不阻断流程
+            try:
+                flag_result = await session.execute(
+                    select(XYAccount.ai_reply_block_ordered_users).where(
+                        XYAccount.account_id == self.cookie_id
+                    )
+                )
+                block_ordered_users = flag_result.scalar_one_or_none()
+                if block_ordered_users is None:
+                    logger.warning(
+                        f"【{self.cookie_id}】实时读取已下单用户禁止AI回复开关为空，回退缓存值"
+                    )
+                    block_ordered_users = account.ai_reply_block_ordered_users
+            except Exception as e:
+                logger.warning(
+                    f"【{self.cookie_id}】实时读取已下单用户禁止AI回复开关失败，回退缓存值: {e}"
+                )
+                block_ordered_users = account.ai_reply_block_ordered_users
+
+            if block_ordered_users:
+                has_blocking_order = await self._has_blocking_order_for_ai_block(
+                    session, send_user_id, owner_id=account.owner_id
+                )
+                if has_blocking_order:
+                    logger.info(
+                        f"【{self.cookie_id}】用户 {send_user_id} 存在进行中未完结订单，"
+                        f"跳过AI回复（ai_reply_block_ordered_users=True）"
+                    )
                     if reply_trace is not None:
                         reply_trace.setdefault("context_snapshot", {})["ai_blocked_reason"] = "ordered_user"
                         reply_trace.setdefault("context_snapshot", {})["buyer_has_orders"] = True
@@ -2541,6 +2612,14 @@ class AutoReplyService:
             )
             
             if reply:
+                # AI 回复出口过滤：剥离/拒绝内部控制前缀（防提示注入触发发送协议）
+                reply = self._sanitize_ai_reply(reply)
+                if not reply:
+                    if reply_trace is not None:
+                        reply_trace["process_status"] = "skipped"
+                        reply_trace["decision_reason"] = "ai_reply_control_prefix_rejected"
+                    return None
+
                 logger.info(f"【{self.cookie_id}】AI回复生成成功: {reply[:50]}...")
                 if reply_trace is not None:
                     reply_trace["reply_strategy"] = "ai"
@@ -2660,39 +2739,59 @@ class AutoReplyService:
             logger.warning(f"【{self.cookie_id}】从数据库反查买家上下文失败: {e}")
             return "", ""
 
-    async def _check_user_has_orders(self, session: AsyncSession, buyer_user_id: str) -> bool:
-        """检查指定买家在当前账号下是否有订单记录
-        
+    async def _has_blocking_order_for_ai_block(
+        self, session: AsyncSession, buyer_user_id: str, owner_id: int
+    ) -> bool:
+        """检查买家在当前账号下是否存在「进行中/未完结」的有效订单。
+
+        判定口径（仅当前账号，不跨账号）：
+        - 归属范围：XYOrder.owner_id == owner_id（命中
+          idx_order_owner_account_buyer_created 复合索引）
+        - 账号范围：XYOrder.account_id == self.cookie_id
+        - 订单方向：仅售出订单（order_role == 'sold'）
+        - 买家匹配：XYOrder.buyer_id == 归一化后的买家ID
+        - 状态范围：订单状态不属于「无效状态 ∪ 已完结状态」即视为进行中/未完结，
+          需要拦截 AI 回复；无效状态（待付款、关闭/取消、已退款）与已完结状态
+          （completed/交易成功/已完成）不触发拦截；其余状态（如 pending_ship、
+          shipped、refunding、unknown 及中文旧状态等）一律按保守策略视为进行中。
+
         Args:
             session: 数据库会话
             buyer_user_id: 买家用户ID
-            
+            owner_id: 账号所属用户ID（与订单 owner_id 对应）
+
         Returns:
-            True表示有订单，False表示无订单
+            True 表示存在进行中/未完结订单，应拦截 AI 回复；
+            False 表示无订单或订单均已完结/无效。
         """
         try:
-            # 防御性检查：买家ID为空时直接返回False
-            if not buyer_user_id or not buyer_user_id.strip():
+            # 防御性检查：归一化买家ID，为空时直接返回False
+            buyer_id = str(buyer_user_id or "").strip()
+            if not buyer_id:
                 logger.info(f"【{self.cookie_id}】买家ID为空，跳过订单检查")
                 return False
-            
-            # 检查订单表中是否存在该买家的订单记录
-            # 使用 account_id 字段匹配卖家账号（对应订单表的 seller_account_id）
-            # 注意：account_id 和 buyer_id 都可能为 None，需要显式排除
+
+            # 存在性查询，避免拉取订单列表造成 N+1
+            # 等值匹配 account_id/buyer_id 已天然排除 NULL；owner_id/account_id/buyer_id
+            # 组合命中复合索引 idx_order_owner_account_buyer_created
             stmt = select(exists().where(
+                XYOrder.owner_id == owner_id,
                 XYOrder.account_id == self.cookie_id,
-                XYOrder.buyer_id == buyer_user_id,
-                XYOrder.account_id.isnot(None),  # 显式排除 account_id 为空的记录
-                XYOrder.buyer_id.isnot(None),    # 显式排除 buyer_id 为空的记录
+                XYOrder.order_role == "sold",
+                XYOrder.buyer_id == buyer_id,
+                XYOrder.status.notin_(self.AI_BLOCK_NON_BLOCKING_ORDER_STATUSES),
             ))
             result = await session.execute(stmt)
-            has_orders = result.scalar()
-            
-            logger.info(f"【{self.cookie_id}】检查买家 {buyer_user_id} 订单记录: {has_orders}")
-            return bool(has_orders)
-            
+            has_blocking_order = result.scalar()
+
+            logger.info(
+                f"【{self.cookie_id}】检查买家 {buyer_id} 进行中订单: "
+                f"{bool(has_blocking_order)}"
+            )
+            return bool(has_blocking_order)
+
         except Exception as e:
-            logger.error(f"【{self.cookie_id}】检查买家订单记录失败: {e}")
+            logger.error(f"【{self.cookie_id}】检查买家进行中订单记录失败: {e}")
             logger.error(traceback.format_exc())
-            # 出错时返回False，不影响正常流程
+            # 出错时返回False，不阻断回复主流程
             return False

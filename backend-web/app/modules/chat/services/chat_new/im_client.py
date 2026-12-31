@@ -9,7 +9,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import time
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlsplit
 
 import aiohttp
 from loguru import logger
@@ -31,6 +33,98 @@ from .im_transport import (
 )
 
 WS_URL = "wss://wss-goofish.dingtalk.com/"
+
+# 闲鱼商品ID最大长度（与 xy_catalog_items.item_id 字段长度保持一致）
+_ITEM_ID_MAX_LENGTH = 64
+# 商品价格字段长度上限（与 xy_catalog_items.price 保持一致）
+_ITEM_PRICE_MAX_LENGTH = 32
+# 商品主图 URL 长度上限
+_ITEM_IMAGE_URL_MAX_LENGTH = 512
+
+
+class ImSendRejected(Exception):
+    """IM 服务端业务拒绝（如安全拦截），message 为服务端返回的明文原因。"""
+
+
+def _has_control_chars(text: str) -> bool:
+    """是否包含 CR/LF、制表符等控制字符"""
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+
+
+def normalize_item_card_price(price: Any) -> str:
+    """规范化商品卡片展示价格：去空白并统一为单个 ¥ 前缀，非法输入抛 ValueError。"""
+    if isinstance(price, bool) or not isinstance(price, (str, int, float)):
+        raise ValueError("商品价格格式无效")
+    text = str(price).strip()
+    if not text:
+        raise ValueError("商品价格不能为空")
+    if _has_control_chars(text):
+        raise ValueError("商品价格格式无效")
+    # 去掉已有货币符号（兼容全角￥与重复前缀）后统一补 ¥，避免出现「¥¥」
+    text = text.lstrip("¥￥").strip()
+    if not text:
+        raise ValueError("商品价格格式无效")
+    if len(text) > _ITEM_PRICE_MAX_LENGTH:
+        raise ValueError("商品价格长度不能超过32个字符")
+    return f"¥{text}"
+
+
+def normalize_item_card_image_url(image_url: Any) -> str:
+    """规范化商品卡片主图地址：校验协议与主机、补全 // 协议、升级阿里 CDN 为 https。"""
+    if image_url is None:
+        raise ValueError("商品主图不能为空")
+    if not isinstance(image_url, str):
+        raise ValueError("商品主图地址无效，需为 http/https 链接")
+    url = image_url.strip()
+    if not url:
+        raise ValueError("商品主图不能为空")
+    if _has_control_chars(url):
+        raise ValueError("商品主图地址无效，需为 http/https 链接")
+    if url.startswith("//"):
+        url = f"https:{url}"
+    if len(url) > _ITEM_IMAGE_URL_MAX_LENGTH:
+        raise ValueError("商品主图地址过长")
+    parsed = urlsplit(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("商品主图地址无效，需为 http/https 链接")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("商品主图地址无效，需为 http/https 链接")
+    # 阿里 CDN 图片统一走 https，避免 https 页面下被浏览器拦截
+    if scheme == "http" and "alicdn.com" in url.lower():
+        url = "https://" + url[len("http://"):]
+    return url
+
+
+def build_item_card_payload(
+    item_id: str, title: str, image_url: str, price: str
+) -> Dict[str, Any]:
+    """构造商品卡片消息内层 payload（纯函数，便于单测）
+
+    外层 content.contentType 固定 101、custom.type 固定 1，内层 contentType=7 为商品卡片结构。
+    """
+    normalized_item_id = str(item_id or "").strip()
+    if not normalized_item_id:
+        raise ValueError("商品ID不能为空")
+    if len(normalized_item_id) > _ITEM_ID_MAX_LENGTH:
+        raise ValueError("商品ID长度不能超过64个字符")
+    normalized_title = str(title or "").strip()
+    if not normalized_title:
+        raise ValueError("商品标题不能为空")
+    normalized_image = normalize_item_card_image_url(image_url)
+    normalized_price = normalize_item_card_price(price)
+    return {
+        "contentType": 7,
+        "itemCard": {
+            "itemTip": "我想要",
+            "item": {
+                "itemId": normalized_item_id,
+                "mainPic": normalized_image,
+                "price": normalized_price,
+                "title": normalized_title,
+            },
+        },
+    }
 
 
 class GoofishImClient(ImTokenMixin, ImTransportMixin):
@@ -75,6 +169,10 @@ class GoofishImClient(ImTokenMixin, ImTransportMixin):
         # 后到的请求发现代次已变化即直接复用新连接，不再重复断连
         self._conn_generation: int = 0
         self._reconnect_lock: asyncio.Lock = asyncio.Lock()
+        # 会话列表流控冷却截止时间（time.monotonic）：被闲鱼 IM 流控（400600001）
+        # 后在冷却期内直接返回流控错误、不再请求网关（失败重试/自动补页叠加会把
+        # 流控窗口越拉越长）
+        self._conv_flow_control_until: float = 0.0
         # 后台任务
         self._recv_task: Optional[asyncio.Task] = None
         self._heartbeat_task: Optional[asyncio.Task] = None
@@ -218,7 +316,11 @@ class GoofishImClient(ImTokenMixin, ImTransportMixin):
         self, start_timestamp: Optional[int] = None, limit: int = 20
     ) -> Dict[str, Any]:
         """
-        获取会话列表（含流控自动重试）
+        获取会话列表
+
+        闲鱼 IM 网关对会话列表接口有限流（400600001）：命中后进入 20 秒本地冷却，
+        冷却期内直接返回流控错误、不再请求网关；单次请求也不再原地 sleep 重试
+        （实测流控窗口以分钟计，即时重试只会叠加请求、把窗口越拉越长）。
 
         Args:
             start_timestamp: 开始时间戳，首页传None(使用MAX_SAFE_INTEGER)，翻页传nextCursor
@@ -230,33 +332,31 @@ class GoofishImClient(ImTokenMixin, ImTransportMixin):
         if start_timestamp is None:
             start_timestamp = 9007199254740991  # Number.MAX_SAFE_INTEGER
 
-        max_retries = 3
-        for attempt in range(max_retries):
-            def _build():
-                mid = generate_mid()
-                return mid, {
-                    "lwp": "/r/Conversation/listNewestPagination",
-                    "headers": {"mid": mid},
-                    "body": [start_timestamp, limit],
-                }
+        # 流控冷却：冷却期内直接返回流控错误，不再请求网关
+        if time.monotonic() < self._conv_flow_control_until:
+            return {
+                "code": "400600001",
+                "reason": "The request has been flow controlled",
+                "scope": "IM",
+            }
 
-            # code=400 时会先刷新 Token 重连再重试一次（查询幂等，可安全重试）
-            response = await self._send_and_wait_with_retry(_build)
-            body = response.get("body", {})
+        def _build():
+            mid = generate_mid()
+            return mid, {
+                "lwp": "/r/Conversation/listNewestPagination",
+                "headers": {"mid": mid},
+                "body": [start_timestamp, limit],
+            }
 
-            # 检查是否被流控
-            if isinstance(body, dict) and body.get("code") == "400600001":
-                wait_sec = (attempt + 1) * 2
-                logger.warning(
-                    f"【{self.account_id}】会话列表被流控，"
-                    f"{wait_sec}秒后重试（{attempt + 1}/{max_retries}）"
-                )
-                await asyncio.sleep(wait_sec)
-                continue
+        # code=400 时会先刷新 Token 重连再重试一次（查询幂等，可安全重试）
+        response = await self._send_and_wait_with_retry(_build)
+        body = response.get("body", {})
 
-            return body
+        # 被流控：记录 20 秒冷却后直接返回流控错误，不做原地重试
+        if isinstance(body, dict) and body.get("code") == "400600001":
+            self._conv_flow_control_until = time.monotonic() + 20
+            logger.warning(f"【{self.account_id}】会话列表被流控，20秒内不再请求会话列表")
 
-        # 重试耗尽，返回最后一次结果
         return body
 
     async def get_messages(
@@ -452,6 +552,83 @@ class GoofishImClient(ImTokenMixin, ImTransportMixin):
                 message_id = raw_message_id
         return {"response": response, "messageId": message_id, "uuid": message_uuid}
 
+    async def send_item_card_message(
+        self,
+        cid: str,
+        to_user_id: str,
+        item_id: str,
+        title: str,
+        image_url: str,
+        price: str,
+    ) -> Dict[str, Any]:
+        """
+        发送商品卡片消息
+
+        外层协议与文本/图片消息一致，外层 contentType=101 且 custom.type=1，
+        内层为 contentType=7 的 itemCard 结构（base64 编码后的 JSON）。
+
+        Args:
+            cid: 会话ID（不含@goofish后缀）
+            to_user_id: 对方用户ID
+            item_id: 商品ID
+            title: 商品标题
+            image_url: 商品主图URL
+            price: 商品价格（可带 ¥/￥ 前缀，发送前统一规范化）
+
+        Returns:
+            包含 response、messageId、uuid 的结果字典
+        Raises:
+            ValueError: 接收方是禁止发送消息的官方机器人，或商品字段缺失/非法。
+        """
+        ensure_xianyu_message_recipient(to_user_id)
+        payload = build_item_card_payload(item_id, title, image_url, price)
+        full_cid = cid if "@goofish" in cid else f"{cid}@goofish"
+        full_to = to_user_id if "@goofish" in to_user_id else f"{to_user_id}@goofish"
+        full_self = f"{self.myid}@goofish"
+
+        data_b64 = base64.b64encode(
+            json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        ).decode("utf-8")
+
+        mid = generate_mid()
+        message_uuid = generate_uuid()
+        msg = {
+            "lwp": "/r/MessageSend/sendByReceiverScope",
+            "headers": {"mid": mid},
+            "body": [
+                {
+                    "uuid": message_uuid,
+                    "cid": full_cid,
+                    "conversationType": 1,
+                    "content": {
+                        "contentType": 101,
+                        "custom": {"type": 1, "data": data_b64},
+                    },
+                    "redPointPolicy": 0,
+                    "extension": {"extJson": "{}"},
+                    "ctx": {"appVersion": "1.0", "platform": "web"},
+                    "mtags": {},
+                    "msgReadStatusSetting": 1,
+                },
+                {"actualReceivers": [full_to, full_self]},
+            ],
+        }
+        # 发送非幂等：code=400 时只刷新 Token 重连、不自动重发，避免重复发送同一条消息
+        response = await self._send_and_wait_with_retry(
+            lambda: (mid, msg), retry_after_reconnect=False
+        )
+        # 与文本/图片发送一致，识别安全拦截等业务错误并抛出明文原因
+        self._raise_if_send_rejected(response)
+        body = response.get("body", {})
+        message_id = ""
+        if isinstance(body, dict):
+            raw_message_id = body.get("messageId") or body.get("1")
+            if isinstance(raw_message_id, dict):
+                raw_message_id = raw_message_id.get("messageId") or raw_message_id.get("1")
+            if isinstance(raw_message_id, str):
+                message_id = raw_message_id
+        return {"response": response, "messageId": message_id, "uuid": message_uuid}
+
     async def recall_message(self, message_id: str) -> Dict[str, Any]:
         """通过闲鱼官方 IM 协议撤回一条消息"""
         mid = generate_mid()
@@ -478,7 +655,7 @@ class GoofishImClient(ImTokenMixin, ImTransportMixin):
             response: IM 服务器返回的完整响应
 
         Raises:
-            Exception: 当响应 body 含 reason（业务错误）时抛出，message 为服务端原因文案
+            ImSendRejected: 当响应 body 含 reason（业务错误）时抛出，message 为服务端原因文案
         """
         if not isinstance(response, dict):
             return
@@ -488,4 +665,4 @@ class GoofishImClient(ImTokenMixin, ImTransportMixin):
             more_info = body.get("moreInfo", "")
             # moreInfo 形如 "CSI_FORBID||安全拦截"，附在原因后便于定位拦截类型
             detail = f"{reason}（{more_info}）" if more_info else reason
-            raise Exception(detail)
+            raise ImSendRejected(detail)

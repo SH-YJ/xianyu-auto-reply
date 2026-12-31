@@ -38,6 +38,13 @@ PERMISSION_LAYOUT_MARKER_KEY = "rbac.permission_layout_backfilled"
 # 调整的顺序不会被覆盖。
 BUILTIN_MENU_ORDER_MARKER_KEY = "rbac.builtin_menu_order_flattened"
 
+# 团购券 AI 菜单名称与子菜单顺序一次性同步标记键。
+# 存量库中 voucher-ai 行 name 仍为旧名「团购券AI客服」；且 voucher-stores 与
+# voucher-configs 早期 sort 冲突（同 sort 按 id 排序导致门店管理排在团购券配置前）。
+# 本同步一次性把名称改为「AI客服配置」并按 PERMISSION_DEFS 子菜单顺序重排 sort；
+# 用独立标记做闸门，之后管理员在权限页调整的名称/顺序不会被覆盖。
+VOUCHER_AI_MENU_SYNC_MARKER_KEY = "rbac.voucher_ai_menu_sync"
+
 # 菜单动态化新增的列（老库升级时幂等补齐）
 PERMISSION_COLUMN_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("type", "VARCHAR(16) NOT NULL DEFAULT 'menu' COMMENT '节点类型：directory/menu/button'"),
@@ -416,6 +423,63 @@ async def init_rbac_defaults() -> None:
                     {"k": BUILTIN_MENU_ORDER_MARKER_KEY},
                 )
                 logger.info("✓ 内置菜单顺序已同步为一级平铺顺序")
+
+            # 1.6 团购券 AI 菜单名称与子菜单顺序同步（仅一次）：
+            #     - 一级标题「团购券AI客服」→「AI客服配置」（仅在仍是旧默认名时改，避免覆盖管理员自定义改名）
+            #     - 早期 voucher-stores 与 voucher-configs 的 sort 冲突，同 sort 按 id 排序会让门店管理排第一；
+            #       按 PERMISSION_DEFS 中 voucher-ai 的 sub_menus 顺序重算 sort，使 configs→stores→faqs 稳定生效
+            #     - 用独立标记闸门保证只做一次，之后管理员在权限页调整的顺序不会被覆盖
+            voucher_ai_menu_synced = (
+                await session.execute(
+                    text("SELECT value FROM xy_system_settings WHERE `key` = :k"),
+                    {"k": VOUCHER_AI_MENU_SYNC_MARKER_KEY},
+                )
+            ).scalar()
+            if not voucher_ai_menu_synced:
+                voucher_ai_perm = next(
+                    (perm for perm in PERMISSION_DEFS if perm.code == "voucher-ai"), None
+                )
+                voucher_ai_module_index = next(
+                    (
+                        idx
+                        for idx, perm in enumerate(PERMISSION_DEFS, start=1)
+                        if perm.code == "voucher-ai"
+                    ),
+                    None,
+                )
+                renamed = (
+                    await session.execute(
+                        text(
+                            "UPDATE xy_permissions SET name = :name "
+                            "WHERE code = 'voucher-ai' AND name = :legacy_name"
+                        ),
+                        {"name": "AI客服配置", "legacy_name": "团购券AI客服"},
+                    )
+                ).rowcount or 0
+                if voucher_ai_perm is not None and voucher_ai_module_index is not None:
+                    for sub_index, sub in enumerate(voucher_ai_perm.sub_menus):
+                        await session.execute(
+                            text(
+                                "UPDATE xy_permissions SET sort = :sort "
+                                "WHERE code = :code AND parent_code = 'voucher-ai' AND type = 'menu'"
+                            ),
+                            {
+                                "code": sub.key,
+                                "sort": voucher_ai_module_index * 100 + 50 + sub_index,
+                            },
+                        )
+                await session.execute(
+                    text(
+                        "INSERT INTO xy_system_settings (`key`, value, description) "
+                        "VALUES (:k, '1', '团购券AI菜单名称与子菜单顺序已同步（一次性闸门，勿删）') "
+                        "ON DUPLICATE KEY UPDATE value = '1'"
+                    ),
+                    {"k": VOUCHER_AI_MENU_SYNC_MARKER_KEY},
+                )
+                logger.info(
+                    "✓ 团购券AI菜单已同步为「AI客服配置」并重排子菜单顺序（重命名 {} 条）",
+                    renamed,
+                )
 
             # 2. 内置角色（code 唯一键幂等）
             system_roles = (

@@ -24,6 +24,7 @@
 import base64
 import json
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import parse_qs, urlparse
 
 # 已知的消息内容标识键：命中任一即认为该 dict 是一条消息内容载荷
 _CONTENT_KEYS = ("text", "image", "picUrl", "audio", "location", "poi", "geo")
@@ -213,6 +214,86 @@ def extract_location(decoded: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     except (TypeError, ValueError):
         pass
     return location
+
+
+def _extract_card_order_id(target_url: str) -> str:
+    """从卡片 targetUrl 中提取平台订单号（bizOrderId 或 id 参数）
+
+    线上真实样本：
+    - fleamarket://adjust_price?flutter=true&bizOrderId=5127897420036052904
+    - fleamarket://order_detail?id=5127897420036052904&role=seller
+    - fleamarket://review_detail?...（无订单参数，返回空）
+
+    平台订单号参数名不统一（bizOrderId/id），且 fleamarket:// 非标准协议，
+    解析失败时容错返回空串，不影响卡片本身展示。
+    """
+    if not target_url:
+        return ""
+    try:
+        query = urlparse(target_url).query
+        if not query:
+            return ""
+        params = parse_qs(query)
+        for key in ("bizOrderId", "id"):
+            values = params.get(key)
+            if values and values[0].strip():
+                return values[0].strip()
+        return ""
+    except Exception:
+        # 非标准 URL（如缺失 scheme 变体）解析异常不影响卡片展示
+        return ""
+
+
+def parse_dx_card(decoded: Any) -> Optional[Dict[str, Any]]:
+    """从内容 dict 解析订单/交易类 dxCard 卡片（contentType=26 等交易通知）
+
+    这类消息（「我已拍下，待付款」「我已付款，等待你发货」等）在闲鱼 App 中渲染为
+    带标题/说明/按钮的白底卡片，而不是普通文本气泡。原始载荷结构：
+
+        {"contentType": 26, "dxCard": {"item": {"main": {
+            "exContent": {"title": "...", "desc": "...",
+                          "button": {"text": "...", ...}},
+            "targetUrl": "fleamarket://..."}}}}
+
+    Args:
+        decoded: 已解析的内容 dict（load_content_json 的输出）
+    Returns:
+        {"title", "desc", "buttonText", "targetUrl", "orderId"}；不含有效 dxCard 结构时返回 None
+    """
+    if not isinstance(decoded, dict):
+        return None
+    try:
+        if decoded.get("contentType") != 26:
+            return None
+        dx_card = decoded.get("dxCard")
+        if not isinstance(dx_card, dict):
+            return None
+        item = dx_card.get("item")
+        if not isinstance(item, dict):
+            return None
+        main = item.get("main")
+        if not isinstance(main, dict):
+            return None
+        ex = main.get("exContent")
+        if not isinstance(ex, dict):
+            return None
+        title = str(ex.get("title") or "").strip()
+        if not title:
+            return None
+        button = ex.get("button")
+        target_url = str(main.get("targetUrl") or "").strip()
+        card: Dict[str, Any] = {
+            "title": title,
+            "desc": str(ex.get("desc") or "").strip(),
+            "buttonText": str(button.get("text") or "").strip()
+            if isinstance(button, dict) else "",
+            "targetUrl": target_url,
+            # 平台订单号（bizOrderId/id 参数），供前端匹配客户订单联动改价/发货按钮
+            "orderId": _extract_card_order_id(target_url),
+        }
+        return card
+    except Exception:
+        return None
 
 
 def interpret_content(

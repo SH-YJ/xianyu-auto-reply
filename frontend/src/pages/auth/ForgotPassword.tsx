@@ -329,31 +329,26 @@ export function ForgotPassword() {
                                     <Form.Item
                     label="新密码"
                   >
-                    <div className="relative">
-                      <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-                      <Input.Password
-                        value={newPassword}
-                        onChange={(e) => setNewPassword(e.target.value)}
-                        placeholder="请输入新密码（至少8位）"
-                        className="pl-9" visible={showPassword} onVisibleChange={setShowPassword} />
-                    </div>
+                    <Input.Password
+                      prefix={<Lock className="w-4 h-4" />}
+                      value={newPassword}
+                      onChange={(e) => setNewPassword(e.target.value)}
+                      placeholder="请输入新密码（至少8位）"
+                      visible={showPassword} onVisibleChange={setShowPassword} />
                   </Form.Item>
 
                   {/* Confirm password */}
                                     <Form.Item
                     label="确认密码"
                   >
-                    <div className="relative">
-                      <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-                      <Input.Password
-                        value={confirmPassword}
-                        onChange={(e) => setConfirmPassword(e.target.value)}
-                        placeholder="请再次输入新密码"
-                        className="pl-9"
-                        visible={showPassword}
-                        onVisibleChange={setShowPassword}
-                      />
-                    </div>
+                    <Input.Password
+                      prefix={<Lock className="w-4 h-4" />}
+                      value={confirmPassword}
+                      onChange={(e) => setConfirmPassword(e.target.value)}
+                      placeholder="请再次输入新密码"
+                      visible={showPassword}
+                      onVisibleChange={setShowPassword}
+                    />
                   </Form.Item>
 
                   <Button type="primary" htmlType="submit" className="w-full"

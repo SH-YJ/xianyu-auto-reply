@@ -3,7 +3,7 @@
 import json
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from common.models.message_notification import MessageNotification
@@ -233,9 +233,16 @@ class MessageNotificationService:
         account = await self.account_service.get_account_for_user(owner_id, account_identifier)
         if not account:
             return False
+        # 同时按 account_identifier 匹配：账号删除重建后残留的历史孤儿绑定
+        # account_pk 为旧账号主键，仅按 account_pk 无法清理
+        # （同时比对 account.account_id，兼容调用方传入 unb 等非 account_id 标识的场景）
         stmt = select(MessageNotification).where(
             MessageNotification.owner_id == owner_id,
-            MessageNotification.account_pk == account.id,
+            or_(
+                MessageNotification.account_pk == account.id,
+                MessageNotification.account_identifier == account_identifier,
+                MessageNotification.account_identifier == account.account_id,
+            ),
         )
         result = await self.session.execute(stmt)
         subscriptions = result.scalars().all()

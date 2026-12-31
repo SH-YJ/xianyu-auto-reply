@@ -27,7 +27,7 @@ from pydantic import BaseModel
 from app.api.deps import get_db_session, require_permission
 from app.modules.accounts.services.account import AccountService
 from app.modules.chat.services.chat_new import get_im_session_manager
-from app.modules.chat.services.chat_new.push_message_parser import is_system_message
+from app.modules.chat.services.chat_new.push_message_parser import is_system_message, strip_html_tags
 from app.modules.chat.services.chat_new.avatar_service import (
     avatar_cache_key,
     get_owner_user_info,
@@ -46,7 +46,11 @@ from common.schemas.common import ApiResponse
 from common.utils.crypto.auth_scope import is_admin_user
 from common.utils.temporal.time_utils import get_beijing_now_naive
 from common.utils.xianyu.xianyu_utils import trans_cookies
-from common.utils.xianyu.xianyu_message_parser import load_content_json, interpret_content
+from common.utils.xianyu.xianyu_message_parser import (
+    load_content_json,
+    interpret_content,
+    parse_dx_card,
+)
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -70,7 +74,12 @@ _SYSTEM_NICK_KEYWORDS = (
 
 router = APIRouter(prefix="/chat-new")
 
-from ._shared import _get_owned_chat_account, _is_valid_nick
+from ._shared import (
+    _get_owned_chat_account,
+    _is_valid_nick,
+    account_not_connected_response,
+    im_flow_control_response,
+)
 
 async def _attach_item_images(
     db: AsyncSession, account_id: str, conversations: list[dict]
@@ -194,7 +203,7 @@ async def get_conversations(
         manager = get_im_session_manager()
         client = manager.clients.get(account_id)
         if not client or not client.is_connected:
-            return ApiResponse(success=False, message="账号未连接，请先连接")
+            return account_not_connected_response()
 
         body = await client.get_conversations(
             start_timestamp=cursor, limit=limit
@@ -208,9 +217,9 @@ async def get_conversations(
                 f"【{account_id}】IM会话列表返回错误, "
                 f"code={err_code}, reason={reason}"
             )
-            # 流控错误给前端提示
+            # 流控错误：专用业务码 40092，前端据此进入冷却避免自动加载反复触发
             if err_code == "400600001":
-                return ApiResponse(success=False, message="请求过于频繁，请稍后再试")
+                return im_flow_control_response()
             return ApiResponse(success=False, message=f"IM服务异常: {reason or err_code}")
 
         # 解析会话列表
@@ -340,7 +349,7 @@ async def get_messages(
         manager = get_im_session_manager()
         client = manager.clients.get(account_id)
         if not client or not client.is_connected:
-            return ApiResponse(success=False, message="账号未连接，请先连接")
+            return account_not_connected_response()
 
         body = await client.get_messages(
             cid=cid, start_timestamp=cursor, limit=limit
@@ -349,6 +358,9 @@ async def get_messages(
         # IM 返回错误时不能伪装成成功的空分页，否则前端会把断线补偿边界
         # 当成已补齐并清除待补偿状态，导致真实消息永久漏拉。
         if isinstance(body, dict) and "reason" in body:
+            # 流控同样走专用业务码，前端据此进入冷却
+            if body.get("code") == "400600001":
+                return im_flow_control_response()
             err_msg = body.get("developerMessage", body.get("reason", ""))
             logger.warning(f"【{account_id}】IM消息列表返回错误: {err_msg}，保留补偿边界等待重试")
             return ApiResponse(
@@ -427,7 +439,7 @@ async def send_message(
         manager = get_im_session_manager()
         client = manager.clients.get(account_id)
         if not client or not client.is_connected:
-            return ApiResponse(success=False, message="账号未连接，请先连接")
+            return account_not_connected_response()
 
         if not req.text.strip():
             return ApiResponse(success=False, message="消息内容不能为空")
@@ -464,7 +476,7 @@ async def recall_message(
         return ApiResponse(success=False, message="账号不存在或无权操作")
     client = get_im_session_manager().clients.get(account_id)
     if not client or not client.is_connected:
-        return ApiResponse(success=False, message="账号未连接")
+        return account_not_connected_response()
     if not req.messageId:
         return ApiResponse(success=False, message="缺少消息ID，无法撤回")
     message_time_ms = req.messageTime * 1000 if req.messageTime < 1_000_000_000_000 else req.messageTime
@@ -657,6 +669,37 @@ def _parse_conversation(conv: dict, myid: str) -> dict | None:
         return None
 
 
+def _parse_message_card_view(extension: dict) -> str | None:
+    """从历史消息 extension 的 bizTag 解析交易卡片视角归属
+
+    取证结论：contentType=26 dxCard 交易卡片的 senderUserId 不可靠，
+    视角标注在 bizTag（JSON 字符串或 dict）的 taskName 尾部——
+    「_卖家」= 给当前账号（卖家）看，「_买家」= 给对方（买家）看。
+
+    HTTP 历史消息的 extension 是否携带 bizTag 以实测为准：拿不到就返回
+    None（保持原 senderUserId 归属逻辑），不做猜测。
+    """
+    try:
+        if not isinstance(extension, dict):
+            return None
+        biz_tag = extension.get("bizTag")
+        if biz_tag is None:
+            return None
+        if isinstance(biz_tag, dict):
+            task_name = str(biz_tag.get("taskName", "") or "")
+        else:
+            parsed = json.loads(str(biz_tag))
+            task_name = str(parsed.get("taskName", "") or "") if isinstance(parsed, dict) else ""
+        if task_name.endswith("_卖家"):
+            return "seller"
+        if task_name.endswith("_买家"):
+            return "buyer"
+        return None
+    except Exception:
+        # 容错：bizTag 解析失败只影响卡片归属展示，不影响消息流
+        return None
+
+
 def _parse_message(model: dict, myid: str) -> dict | None:
     """
     解析单条消息
@@ -700,6 +743,7 @@ def _parse_message(model: dict, myid: str) -> dict | None:
         msg_text = ""
         msg_images = []
         msg_location = None
+        msg_card = None
 
         if custom_data:
             # 文本/图片/语音等通用内容解析统一走公共模块（HTTP 历史消息载荷为 base64）；
@@ -708,22 +752,29 @@ def _parse_message(model: dict, myid: str) -> dict | None:
             # contentType/内容键）仍能进入下方 elif 分支被识别为 card，而非被误降级成 summary。
             decoded = load_content_json(custom_data)
             if decoded is not None:
-                msg_text, msg_images, msg_type, msg_location = interpret_content(decoded)
-                if msg_type == "image" and not msg_images:
-                    # 图片但未取到 URL，占位提示
-                    msg_text = "[图片]"
-                elif not msg_type:
-                    # 公共模块未识别：卡片/系统消息或未知类型，走本接口特有降级
-                    content_type = decoded.get("contentType", 0)
-                    if "title" in decoded or "template" in decoded:
-                        msg_type = "card"
-                        msg_text = str(
-                            decoded.get("title", decoded.get("template", "[卡片消息]"))
-                        )
-                    else:
-                        msg_type = "text"
-                        summary = custom.get("summary", "")
-                        msg_text = str(summary) if summary else f"[未知消息类型:{content_type}]"
+                # 订单/交易类 dxCard 卡片（contentType=26）：解析出卡片结构供前端按
+                # 闲鱼 App 样式渲染，text 用卡片标题（无方括号）
+                msg_card = parse_dx_card(decoded)
+                if msg_card is not None:
+                    msg_type = "system"
+                    msg_text = msg_card["title"]
+                else:
+                    msg_text, msg_images, msg_type, msg_location = interpret_content(decoded)
+                    if msg_type == "image" and not msg_images:
+                        # 图片但未取到 URL，占位提示
+                        msg_text = "[图片]"
+                    elif not msg_type:
+                        # 公共模块未识别：卡片/系统消息或未知类型，走本接口特有降级
+                        content_type = decoded.get("contentType", 0)
+                        if "title" in decoded or "template" in decoded:
+                            msg_type = "card"
+                            msg_text = str(
+                                decoded.get("title", decoded.get("template", "[卡片消息]"))
+                            )
+                        else:
+                            msg_type = "text"
+                            summary = custom.get("summary", "")
+                            msg_text = str(summary) if summary else f"[未知消息类型:{content_type}]"
             else:
                 # base64解码或JSON解析失败，用 summary 降级
                 summary = custom.get("summary", "")
@@ -736,6 +787,26 @@ def _parse_message(model: dict, myid: str) -> dict | None:
         # 平台代发的系统通知（订单流转/评价/自提等）居中展示，不归入买卖双方
         if is_system_message(msg_text):
             msg_type = "system"
+            # 通知文案可能内嵌 <font> 等富文本标签（如「温馨提醒…查看商品详情」），
+            # 展示前剥离标签只留纯文字
+            msg_text = strip_html_tags(msg_text)
+
+        # 撤回识别：对方撤回后平台把原消息内容置空（无 custom.data 且无 summary），
+        # 降级成「[系统消息]」占位。sender 是对方且内容为占位符时，渲染为
+        # 「对方撤回了一条消息」撤回提示（不是平台系统通知）
+        if (
+            msg_type == "system"
+            and msg_text in ("[系统消息]", "系统消息")
+            and not is_self
+        ):
+            msg_type = "recall"
+            msg_text = "对方撤回了一条消息"
+
+        # 交易卡片视角归属：senderUserId 不可靠，以 extension.bizTag.taskName
+        # 尾部「_卖家」/「_买家」为准（extension 无 bizTag 时为 None）
+        msg_card_view = (
+            _parse_message_card_view(extension) if msg_card is not None else None
+        )
 
         # 位置消息未能解析出坐标时打印原始内容，便于按真实结构补充映射
         if not msg_location and "位置" in str(msg_text):
@@ -759,6 +830,11 @@ def _parse_message(model: dict, myid: str) -> dict | None:
             "text": msg_text,
             "images": msg_images,
             "location": msg_location,
+            "card": msg_card,
+            # 交易卡片视角归属（"seller"=当前账号 / "buyer"=对方 / None=未知），
+            # 与推送路径 push_message_parser.py 的输出字段保持一致；
+            # 前端卡片归属以 isSelf 为准，此字段仅作参考
+            "cardView": msg_card_view,
             "read": is_read,
             "time": msg_time,
         }

@@ -468,14 +468,12 @@ export function Login() {
                                     <Form.Item
                     label="密码"
                   >
-                    <div className="relative">
-                      <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-                      <Input.Password
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        placeholder="请输入密码"
-                        className="pl-9" visible={showPassword} onVisibleChange={setShowPassword} />
-                    </div>
+                    <Input.Password
+                      prefix={<Lock className="w-4 h-4" />}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="请输入密码"
+                      visible={showPassword} onVisibleChange={setShowPassword} />
                   </Form.Item>
                 </>
               )}
@@ -501,14 +499,12 @@ export function Login() {
                                     <Form.Item
                     label="密码"
                   >
-                    <div className="relative">
-                      <Lock className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-                      <Input.Password
-                        value={emailPassword}
-                        onChange={(e) => setEmailPassword(e.target.value)}
-                        placeholder="请输入密码"
-                        className="pl-9" visible={showPassword} onVisibleChange={setShowPassword} />
-                    </div>
+                    <Input.Password
+                      prefix={<Lock className="w-4 h-4" />}
+                      value={emailPassword}
+                      onChange={(e) => setEmailPassword(e.target.value)}
+                      placeholder="请输入密码"
+                      visible={showPassword} onVisibleChange={setShowPassword} />
                   </Form.Item>
                 </>
               )}

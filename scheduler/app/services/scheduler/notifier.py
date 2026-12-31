@@ -7,9 +7,11 @@ from __future__ import annotations
 from loguru import logger
 from sqlalchemy import select
 
+from common.db.query_conditions import not_deleted
 from common.db.session import async_session_maker
 from common.models import NotificationChannel
 from common.models.message_notification import MessageNotification
+from common.models.xy_account import XYAccount
 from common.utils.notification.notification_template import render_notification_template
 from common.utils.notification.notification_utils import (
     parse_notification_config,
@@ -55,9 +57,18 @@ async def send_notification_to_owner(
                         MessageNotification,
                         MessageNotification.channel_id == NotificationChannel.id,
                     )
+                    .join(
+                        XYAccount,
+                        XYAccount.id == MessageNotification.account_pk,
+                    )
                     .where(
                         MessageNotification.owner_id == owner_id,
+                        XYAccount.owner_id == MessageNotification.owner_id,
+                        XYAccount.account_id == account_id,
                         MessageNotification.account_identifier == account_id,
+                        NotificationChannel.owner_id == owner_id,
+                        not_deleted(MessageNotification),
+                        not_deleted(NotificationChannel),
                         MessageNotification.enabled.is_(True),
                         NotificationChannel.enabled.is_(True),
                     )

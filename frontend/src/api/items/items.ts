@@ -476,6 +476,10 @@ export interface ItemAiPromptConfig {
   ai_prompt: string
   /** 该商品是否开启AI回复（账号AI总开关需同时开启） */
   ai_reply_enabled: boolean
+  /** 绑定的团购券配置ID，未绑定为 null */
+  voucher_config_id?: number | null
+  /** 绑定的 FAQ ID 列表 */
+  faq_ids?: number[]
 }
 
 // 获取商品AI设置配置
@@ -488,11 +492,16 @@ export const saveItemAiPrompt = (
   cookieId: string,
   itemId: string,
   aiPrompt: string,
-  aiReplyEnabled = false
+  aiReplyEnabled = false,
+  voucherConfigId: number | null = null,
+  faqIds?: number[] | null
 ): Promise<ApiResponse> => {
   return put(`${ITEM_PREFIX}/${cookieId}/${itemId}/ai-prompt`, {
     ai_prompt: aiPrompt,
     ai_reply_enabled: aiReplyEnabled,
+    voucher_config_id: voucherConfigId,
+    // 仅传入时携带：未传保持后端「不修改」语义，空数组表示清空
+    ...(faqIds !== undefined ? { faq_ids: faqIds } : {}),
   })
 }
 

@@ -9,7 +9,7 @@
  *
  * 值格式：withSeconds ? 'YYYY-MM-DDTHH:mm:ss' : 'YYYY-MM-DDTHH:mm'，空字符串表示未选择
  */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Calendar, ChevronLeft, ChevronRight, X } from 'lucide-react'
 import { cn } from '@/utils/cn'
@@ -81,7 +81,13 @@ export function DateTimePicker({
   className,
 }: DateTimePickerProps) {
   const [isOpen, setIsOpen] = useState(false)
-  const [panelStyle, setPanelStyle] = useState<React.CSSProperties>({})
+  // 默认隐藏，展开前同步算好位置，避免未定位一帧撑开页面导致弹窗抖动
+  const [panelStyle, setPanelStyle] = useState<React.CSSProperties>({
+    position: 'fixed',
+    top: 0,
+    left: 0,
+    visibility: 'hidden',
+  })
 
   const selected = useMemo(() => parseValue(value, withSeconds), [value, withSeconds])
   const today = useMemo(() => new Date(), [])
@@ -135,6 +141,29 @@ export function DateTimePicker({
     return false
   }
 
+  // 按触发器位置计算固定定位面板，展开前同步调用避免首帧抖动
+  const computePanelStyle = useCallback((): React.CSSProperties => {
+    const trigger = triggerRef.current
+    if (!trigger) return { position: 'fixed', top: 0, left: 0, visibility: 'hidden' }
+    const rect = trigger.getBoundingClientRect()
+    const viewportPadding = 8
+    const spaceBelow = window.innerHeight - rect.bottom - viewportPadding
+    const spaceAbove = rect.top - viewportPadding
+    const openUp = spaceBelow < PANEL_HEIGHT && spaceAbove > spaceBelow
+    // 面板宽度固定，仅在右侧空间不足时向左收，避免溢出视口
+    const left = Math.min(rect.left, window.innerWidth - panelWidth - viewportPadding)
+
+    return {
+      position: 'fixed',
+      left: Math.max(viewportPadding, left),
+      width: panelWidth,
+      top: openUp ? undefined : rect.bottom + 4,
+      bottom: openUp ? window.innerHeight - rect.top + 4 : undefined,
+      zIndex: 9999,
+      visibility: 'visible',
+    }
+  }, [panelWidth])
+
   const openPanel = () => {
     const base = selected ?? {
       year: today.getFullYear(),
@@ -150,6 +179,7 @@ export function DateTimePicker({
     setDraftHour(base.hour)
     setDraftMinute(base.minute)
     setDraftSecond(base.second)
+    setPanelStyle(computePanelStyle())
     setIsOpen(true)
   }
 
@@ -168,24 +198,7 @@ export function DateTimePicker({
   useEffect(() => {
     if (!isOpen) return
     const updatePosition = () => {
-      const trigger = triggerRef.current
-      if (!trigger) return
-      const rect = trigger.getBoundingClientRect()
-      const viewportPadding = 8
-      const spaceBelow = window.innerHeight - rect.bottom - viewportPadding
-      const spaceAbove = rect.top - viewportPadding
-      const openUp = spaceBelow < PANEL_HEIGHT && spaceAbove > spaceBelow
-      // 面板宽度固定，仅在右侧空间不足时向左收，避免溢出视口
-      const left = Math.min(rect.left, window.innerWidth - panelWidth - viewportPadding)
-
-      setPanelStyle({
-        position: 'fixed',
-        left: Math.max(viewportPadding, left),
-        width: panelWidth,
-        top: openUp ? undefined : rect.bottom + 4,
-        bottom: openUp ? window.innerHeight - rect.top + 4 : undefined,
-        zIndex: 9999,
-      })
+      setPanelStyle(computePanelStyle())
     }
 
     updatePosition()
@@ -195,7 +208,7 @@ export function DateTimePicker({
       window.removeEventListener('resize', updatePosition)
       window.removeEventListener('scroll', updatePosition, true)
     }
-  }, [isOpen, panelWidth])
+  }, [isOpen, computePanelStyle])
 
   // 与 DatePicker 相同的 42 格月视图
   const cells = useMemo(() => {

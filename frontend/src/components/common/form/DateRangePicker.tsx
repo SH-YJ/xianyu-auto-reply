@@ -6,7 +6,7 @@
  * - 选完结束日期自动收起；选到开始后，超过最大跨度的日期直接置灰
  * - 支持悬停预览范围、一键清除；值为 YYYY-MM-DD 字符串对，空字符串表示未选择
  */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Calendar, ChevronLeft, ChevronRight, X } from 'lucide-react'
 import { cn } from '@/utils/cn'
@@ -60,7 +60,13 @@ export function DateRangePicker({
   className,
 }: DateRangePickerProps) {
   const [isOpen, setIsOpen] = useState(false)
-  const [panelStyle, setPanelStyle] = useState<React.CSSProperties>({})
+  // 默认隐藏，展开前同步算好位置，避免未定位一帧撑开页面导致弹窗抖动
+  const [panelStyle, setPanelStyle] = useState<React.CSSProperties>({
+    position: 'fixed',
+    top: 0,
+    left: 0,
+    visibility: 'hidden',
+  })
 
   const today = useMemo(() => new Date(), [])
   const startDate = useMemo(() => parseDateValue(startValue), [startValue])
@@ -90,6 +96,29 @@ export function DateRangePicker({
     return false
   }
 
+  // 按触发器位置计算固定定位面板，展开前同步调用避免首帧抖动
+  const computePanelStyle = useCallback((): React.CSSProperties => {
+    const trigger = triggerRef.current
+    if (!trigger) return { position: 'fixed', top: 0, left: 0, visibility: 'hidden' }
+    const rect = trigger.getBoundingClientRect()
+    const viewportPadding = 8
+    const spaceBelow = window.innerHeight - rect.bottom - viewportPadding
+    const spaceAbove = rect.top - viewportPadding
+    const openUp = spaceBelow < PANEL_HEIGHT && spaceAbove > spaceBelow
+    const width = Math.max(rect.width, PANEL_WIDTH)
+    const left = Math.min(rect.left, window.innerWidth - width - viewportPadding)
+
+    return {
+      position: 'fixed',
+      left: Math.max(viewportPadding, left),
+      width,
+      top: openUp ? undefined : rect.bottom + 4,
+      bottom: openUp ? window.innerHeight - rect.top + 4 : undefined,
+      zIndex: 9999,
+      visibility: 'visible',
+    }
+  }, [])
+
   const openPanel = () => {
     const base = startDate ?? { year: today.getFullYear(), month: today.getMonth(), day: today.getDate() }
     setViewYear(base.year)
@@ -97,6 +126,7 @@ export function DateRangePicker({
     // 两端都已选择时重新开始；只选了开始时接着选结束
     setPickingEnd(!!startDate && !endDate)
     setHoverValue('')
+    setPanelStyle(computePanelStyle())
     setIsOpen(true)
   }
 
@@ -113,29 +143,12 @@ export function DateRangePicker({
     return () => document.removeEventListener('mousedown', handleClickOutside)
   }, [isOpen])
 
-  // 面板定位：固定定位挂 body，空间不足时向上展开
+  // 打开期间跟随滚动/窗口尺寸更新面板位置
   useEffect(() => {
     if (!isOpen) return
 
     const updatePosition = () => {
-      const trigger = triggerRef.current
-      if (!trigger) return
-      const rect = trigger.getBoundingClientRect()
-      const viewportPadding = 8
-      const spaceBelow = window.innerHeight - rect.bottom - viewportPadding
-      const spaceAbove = rect.top - viewportPadding
-      const openUp = spaceBelow < PANEL_HEIGHT && spaceAbove > spaceBelow
-      const width = Math.max(rect.width, PANEL_WIDTH)
-      const left = Math.min(rect.left, window.innerWidth - width - viewportPadding)
-
-      setPanelStyle({
-        position: 'fixed',
-        left: Math.max(viewportPadding, left),
-        width,
-        top: openUp ? undefined : rect.bottom + 4,
-        bottom: openUp ? window.innerHeight - rect.top + 4 : undefined,
-        zIndex: 9999,
-      })
+      setPanelStyle(computePanelStyle())
     }
 
     updatePosition()
@@ -145,7 +158,7 @@ export function DateRangePicker({
       window.removeEventListener('resize', updatePosition)
       window.removeEventListener('scroll', updatePosition, true)
     }
-  }, [isOpen])
+  }, [isOpen, computePanelStyle])
 
   // 面板展示的 42 个单元格（含上下月补位）
   const cells = useMemo(() => {

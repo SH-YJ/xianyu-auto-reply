@@ -8,6 +8,28 @@ import { del, get, post, put } from '@/utils/request'
 
 const PREFIX = '/api/v1/chat-new'
 
+/**
+ * 后端业务码：IM 未连接（见 backend chat_new/_shared.py 的 API_CODE_ACCOUNT_NOT_CONNECTED）。
+ * 收到此码说明后端已确认该账号 IM 断开，前端据此把账号标记为离线，避免盲目重试刷屏。
+ */
+export const API_CODE_ACCOUNT_NOT_CONNECTED = 40091
+
+/** 后端业务码：IM 网关流控（闲鱼 400600001 映射为 40092）。前端据此进入冷却，避免自动加载反复触发 */
+export const API_CODE_IM_FLOW_CONTROL = 40092
+
+/** 账号 IM 未连接专用错误，供调用方 instanceof 识别后同步账号状态 */
+export class AccountNotConnectedError extends Error {}
+
+/** IM 流控专用错误，供调用方 instanceof 识别后进入失败冷却 */
+export class ImFlowControlError extends Error {}
+
+/** 从统一响应体构造错误：未连接/流控业务码抛专用错误，其余按原文案抛普通错误 */
+function throwBusinessError(message: string | undefined, fallback: string, code?: number): never {
+  if (code === API_CODE_ACCOUNT_NOT_CONNECTED) throw new AccountNotConnectedError(message || fallback)
+  if (code === API_CODE_IM_FLOW_CONTROL) throw new ImFlowControlError(message || fallback)
+  throw new Error(message || fallback)
+}
+
 
 // ==================== 类型定义 ====================
 
@@ -106,17 +128,35 @@ export interface ChatLocation {
   longitude?: number
 }
 
+/** 订单/交易类系统通知卡片（闲鱼 dxCard，contentType=26） */
+export interface ChatSystemCard {
+  title: string
+  desc?: string
+  buttonText?: string
+  targetUrl?: string
+  /** 卡片关联的平台订单号（targetUrl 的 bizOrderId/id 参数，提取失败为空串），
+   * 用于与客户订单列表 order_no 匹配，联动改价/发货按钮状态 */
+  orderId?: string
+}
+
 /** 聊天消息 */
 export interface ChatMessage {
   messageId: string
   senderId: string
   senderName: string
   isSelf: boolean
-  type: 'text' | 'image' | 'system' | 'card' | 'location'
+  /** recall=撤回提示（对方撤回后平台置空原消息内容，渲染为居中撤回提示） */
+  type: 'text' | 'image' | 'system' | 'card' | 'location' | 'recall'
   text: string
   images: string[]
   /** 地理位置消息的详细信息（仅 type=location 时有值） */
   location?: ChatLocation | null
+  /** 订单/交易卡片内容（仅 type=system 的交易通知有值，按闲鱼 App 卡片样式渲染） */
+  card?: ChatSystemCard | null
+  /** 交易卡片视角归属：senderUserId 不可靠，后端以 bizTag.taskName 尾部
+   * 「_卖家」/「_买家」为准（seller=卡片给当前账号看，buyer=给对方看）；
+   * 旧消息/历史路径拿不到 bizTag 时为 null/undefined，前端保持原有归属展示 */
+  cardView?: 'seller' | 'buyer' | null
   /** 对方是否已读（仅自己发送的消息有意义，readStatus=2 时为 true） */
   read?: boolean
   time: number
@@ -177,6 +217,7 @@ export const getConversations = async (
   const res = await get<{
     success: boolean
     message?: string
+    code?: number
     data: {
       conversations: Conversation[]
       hasMore: boolean
@@ -185,7 +226,7 @@ export const getConversations = async (
       sortBound?: number | null
     }
   }>(`${PREFIX}/conversations/${accountId}?${params.toString()}`)
-  if (!res.success) throw new Error(res.message || '获取会话列表失败')
+  if (!res.success) throwBusinessError(res.message, '获取会话列表失败', res.code)
   const data = res.data || { conversations: [], hasMore: false, nextCursor: null }
   // 后端 hasMore 可能返回数字 0/1，强制转为布尔值避免 React 渲染出 "0"
   data.hasMore = !!data.hasMore
@@ -334,9 +375,10 @@ export const getMessages = async (
   const res = await get<{
     success: boolean
     message?: string
+    code?: number
     data: { messages: ChatMessage[]; hasMore: boolean; nextCursor: number | null }
   }>(`${PREFIX}/messages/${accountId}/${cid}?${params.toString()}`)
-  if (!res.success) throw new Error(res.message || '获取聊天记录失败')
+  if (!res.success) throwBusinessError(res.message, '获取聊天记录失败', res.code)
   return res.data || { messages: [], hasMore: false, nextCursor: null }
 }
 

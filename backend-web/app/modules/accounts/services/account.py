@@ -452,6 +452,19 @@ class AccountService:
         await self.session.commit()
 
     async def delete_account(self, account: XYAccount) -> None:
+        from sqlalchemy import delete, or_
+        from common.models.message_notification import MessageNotification
+
+        # 先清理该账号的通知绑定（同一事务）：仅删账号会残留按 account_identifier
+        # 匹配的孤儿绑定，账号同 ID 重建后会被运行时继续命中并误触发通知
+        stmt = delete(MessageNotification).where(
+            MessageNotification.owner_id == account.owner_id,
+            or_(
+                MessageNotification.account_pk == account.id,
+                MessageNotification.account_identifier == account.account_id,
+            ),
+        )
+        await self.session.execute(stmt)
         await self.session.delete(account)
         await self.session.commit()
 

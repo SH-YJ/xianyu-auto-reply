@@ -33,6 +33,8 @@ import {
   recallMessage,
   getOfficialBlacklistStatus,
   changeOfficialBlacklist,
+  AccountNotConnectedError,
+  ImFlowControlError,
   type ChatAccount,
   type Conversation,
   type BuyerInfo,
@@ -60,7 +62,7 @@ import { BuyerInfoPanel } from './BuyerInfoPanel'
 import { CouponCodeSendModal } from './CouponCodeSendModal'
 import { ExportChatModal } from './ExportChatModal'
 import { QuickPhrasesPanel } from './QuickPhrasesPanel'
-import { getOrderStatusMeta } from './orderStatus'
+import { getOrderStatusMeta, SHIPPABLE_STATUSES } from './orderStatus'
 import { OrderDetailModal } from './OrderDetailModal'
 import { AccountSwitcher, AccountListItem } from './AccountSwitcher'
 
@@ -225,6 +227,7 @@ const canRecallMessage = (message: ChatMessage) =>
   message.isSelf &&
   !!message.messageId &&
   message.type !== 'system' &&
+  message.type !== 'recall' &&
   Date.now() - toTimestampMs(message.time) >= 0 &&
   Date.now() - toTimestampMs(message.time) <= 120_000
 
@@ -531,6 +534,11 @@ export function ChatNew() {
   // ==================== WebSocket 实时推送（多账号） ====================
   /** 更新会话列表的通用逻辑（可作用于 state 数组或缓存数组） */
   const updateConvList = (convs: Conversation[], cid: string, summary: string, msg: ChatMessage, isViewing: boolean): Conversation[] => {
+    // 未读数语义 = 「对方发来的、我还没看过的消息数」。
+    // 自己发出的消息（AI 自动回复 / 卖家在手机 App 回复）后端也会回推（isSelf=true，
+    // 用于前端追加消息和回填占位消息 ID），但不能计入未读；
+    // 平台系统通知（type=system）与撤回提示（type=recall）不是买家消息，不计入未读。
+    const shouldCountUnread = !msg.isSelf && msg.type !== 'system' && msg.type !== 'recall'
     // 推送没带时间时按到达时间处理
     const time = msg.time || Date.now()
     const current = convs.find((c) => c.cid === cid)
@@ -539,7 +547,8 @@ export function ChatNew() {
     if (current) {
       const updated = convs.map((c) => {
         if (c.cid !== cid) return c
-        return { ...c, lastMessageSummary: summary, lastMessageTime: time, unreadCount: isViewing ? 0 : c.unreadCount + 1 }
+        // 正在浏览该会话时任何消息都视为已读；否则只有对方消息才累加未读
+        return { ...c, lastMessageSummary: summary, lastMessageTime: time, unreadCount: isViewing ? 0 : shouldCountUnread ? c.unreadCount + 1 : c.unreadCount }
       })
       // 位置由最后一条消息的时间决定，而不是一律置顶
       return sortConversations(updated)
@@ -551,7 +560,7 @@ export function ChatNew() {
       otherUserName: msg.isSelf ? '' : (isValidNick(msg.senderName) ? msg.senderName : ''),
       otherUserAvatar: '', itemTitle: '',
       lastMessageSummary: summary, lastMessageTime: time,
-      unreadCount: isViewing ? 0 : 1,
+      unreadCount: isViewing || !shouldCountUnread ? 0 : 1,
     }
     return sortConversations([newConv, ...convs])
   }
@@ -600,6 +609,8 @@ export function ChatNew() {
   // WebSocket 断连时刷新账号状态，保留订阅以等待 IM 临时离线后恢复
   // （节流：最多每 5 秒刷一次，避免网络抖动时请求风暴）
   const lastDisconnectRefreshRef = useRef(0)
+  /** 每个账号最近一次会话加载因「账号未连接」失败的时间：观察器触发前做冷却，防止死循环刷屏 */
+  const convLoadFailAtRef = useRef<Record<string, number>>({})
   const handleWsDisconnect = useCallback((accountId: string) => {
     prepareAccountRecovery(accountId, true)
     const now = Date.now()
@@ -613,6 +624,24 @@ export function ChatNew() {
       })
       .catch((error: Error) => addToast({ message: error.message, type: 'error' }))
   }, [addToast, prepareAccountRecovery])
+
+  /**
+   * 后端确认账号 IM 未连接（业务码 40091）时同步前端状态：绿点变灰、
+   * 观察器停止自动重试。仅本地标记，不弹额外 toast（请求失败已有提示），
+   * 用户点击账号或会话时仍会按「未连接自动连接」逻辑重连。
+   */
+  const markAccountOffline = useCallback((accountId: string) => {
+    setAccounts((prev) => {
+      const target = prev.find((account) => account.account_id === accountId)
+      // 已是离线状态则不产生新的 state，避免触发无关重渲染
+      if (!target || !target.connected) return prev
+      return prev.map((account) => (
+        account.account_id === accountId ? { ...account, connected: false } : account
+      ))
+    })
+    // 会话缓存还标着 hasMore，观察器会在加载结束后重建；记录失败时间做冷却
+    convLoadFailAtRef.current[accountId] = Date.now()
+  }, [])
 
   // WebSocket 首次连接或重连成功后，补偿会话缓存，并刷新当前窗口
   const reloadCurrentChatRef = useRef<(accountId: string) => void>(() => {})
@@ -823,6 +852,8 @@ export function ChatNew() {
       }))
     await request.then((result) => {
       if (!result || !isCurrent()) return
+      // 加载成功后解除该账号的失败冷却，观察器恢复正常自动加载
+      delete convLoadFailAtRef.current[accountId]
       const latest = result.items.map((conversation) => {
         const info = userInfoCacheRef.current[conversation.otherUserId]
         if (!info) return conversation
@@ -866,14 +897,24 @@ export function ChatNew() {
         }).catch((error: Error) => addToast({ message: error.message, type: 'error' }))
       }
     }).catch((error: Error) => {
+      if (!isCurrent()) return
+      // 后端确认 IM 未连接：同步账号状态为离线，观察器靠冷却避免反复触发
+      if (error instanceof AccountNotConnectedError) markAccountOffline(accountId)
+      // IM 流控（请求过于频繁）：同样进入失败冷却，避免观察器重建后立刻再次触发加载、
+      // 把闲鱼网关的流控窗口越拉越长
+      if (error instanceof ImFlowControlError) convLoadFailAtRef.current[accountId] = Date.now()
       // 自动补页失败不打扰用户，滚动到底部或刷新时会重新拉取
       if (isCurrent() && !auto) addToast({ message: error.message, type: 'error' })
     }).finally(() => {
       if (requestId === convRequestIdRef.current[accountId] && isActive()) setLoadingConvs(false)
     })
-  }, [addToast])
+  }, [addToast, markAccountOffline])
 
   // 会话列表滚动到底部自动加载（底部哨兵进入可视区域即触发）
+  // 「账号未连接」失败后进入冷却期，回调内检查后跳过触发：
+  // 观察器每次加载结束都会销毁重建，重建后的初始报告会立即再触发加载，
+  // 不做冷却会形成「失败→重建→再失败」的死循环刷屏。
+  const CONV_LOAD_FAIL_COOLDOWN_MS = 30000
   useEffect(() => {
     const root = convListRef.current
     const sentinel = convSentinelRef.current
@@ -881,6 +922,8 @@ export function ChatNew() {
     const observer = new IntersectionObserver(
       (entries) => {
         if (entries.some((entry) => entry.isIntersecting)) {
+          const failedAt = convLoadFailAtRef.current[activeAccountId] ?? 0
+          if (Date.now() - failedAt < CONV_LOAD_FAIL_COOLDOWN_MS) return
           void loadConversations(activeAccountId, true)
         }
       },
@@ -1013,12 +1056,13 @@ export function ChatNew() {
       }
     }).catch((error: Error) => {
       if (!isCurrent()) return
+      if (error instanceof AccountNotConnectedError) markAccountOffline(accountId)
       setMsgLoadError(error.message || '获取聊天记录失败')
       toastMessageError(cid, error.message || '获取聊天记录失败')
     }).finally(() => {
       if (requestId === msgRequestIdRef.current) setLoadingMsgs(false)
     })
-  }, [addToast, toastMessageError])
+  }, [addToast, markAccountOffline, toastMessageError])
 
   const loadMessages = useCallback(async (accountId: string, cid: string, append = false) => {
     if (!accountId || !cid) return
@@ -1049,12 +1093,13 @@ export function ChatNew() {
       }).catch((error: Error) => {
         if (!isCurrent()) return
         // 账号掉线等错误只做行内提示 + 单次 toast，避免滚动时反复弹窗
+        if (error instanceof AccountNotConnectedError) markAccountOffline(accountId)
         setMsgLoadError(error.message || '获取聊天记录失败')
         toastMessageError(cid, error.message || '获取聊天记录失败')
       }).finally(() => {
         if (requestId === msgRequestIdRef.current) setLoadingMsgs(false)
       })
-  }, [addToast, catchUpActiveConversation, toastMessageError])
+  }, [addToast, catchUpActiveConversation, markAccountOffline, toastMessageError])
 
   // 消息不足一屏时无法滚动到顶部，自动补齐更早的消息（加载失败后暂停重试）
   useEffect(() => {
@@ -1693,7 +1738,7 @@ export function ChatNew() {
       const res = await recallMessage(activeAccountId, msg.messageId, msg.time)
       if (!res.success) throw new Error(res.message || '撤回失败')
       setMessages((prev) => prev.map((item) => item.messageId === msg.messageId
-        ? { ...item, type: 'system', text: '你撤回了一条消息', images: [] }
+        ? { ...item, type: 'recall' as const, text: '你撤回了一条消息', images: [] }
         : item))
       addToast({ message: res.message || '消息已撤回', type: 'success' })
     } catch (e: any) {
@@ -2097,7 +2142,11 @@ export function ChatNew() {
                   )}
                 </button>
                 <button
-                  onClick={() => { setConvCursor(null); loadConversations(activeAccountId) }}
+                  onClick={() => {
+                    // 用户手动刷新不受失败冷却限制；非当前账号的冷却记录一并清掉过期项
+                    delete convLoadFailAtRef.current[activeAccountId]
+                    setConvCursor(null); loadConversations(activeAccountId)
+                  }}
                   className="p-1.5 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-md"
                   title="刷新会话"
                 >
@@ -2324,12 +2373,173 @@ export function ChatNew() {
                 </p>
               ) : null}
               {messages.map((msg, idx) => (
-                msg.type === 'system' ? (
-                  <div key={msg.messageId || idx} className="flex justify-center">
-                    <span className="max-w-[80%] rounded-full bg-gray-200/80 dark:bg-gray-700/70 px-3 py-1 text-center text-xs text-gray-500 dark:text-gray-400 break-words">
-                      {msg.text}
-                    </span>
+                msg.type === 'system' && msg.card ? (
+                  // 订单/交易类系统通知（dxCard 卡片）：白底通知卡，结构为
+                  // 标题 / 分隔线 / 说明 / 右下动作词，固定宽度统一观感；
+                  // 「修改价格」「去发货」映射为真实按钮（按匹配订单状态联动启用/置灰），
+                  // 其余动作词（查看评价/去处理/查看详情等）保持纯展示 Tag
+                  // 归属：以解析后的 senderId 与当前账号比对（isSelf）为准——
+                  // 用户实测确认该比对「分得很清楚」；bizTag.taskName 视角标注
+                  // 与 App 实际展示对不上，仅作为调试信息保留在原生信息面板
+                  (() => {
+                    const cardIsSelf = msg.isSelf
+                    // 卡片订单与客户订单列表按平台订单号匹配（两者同为平台订单号）；
+                    // 历史旧卡片无 orderId / 提取失败时 matchedOrder 为空，按钮置灰
+                    const matchedOrder = msg.card.orderId
+                      ? customerOrders.find((o) => o.order_no === msg.card!.orderId)
+                      : undefined
+                    const isAdjustPriceAction = msg.card.buttonText === '修改价格'
+                    const isDeliverAction = msg.card.buttonText === '去发货'
+                    // 「去处理」出现在买家发起退款的卡片（如「我发起了退款申请·等待你处理」），
+                    // 映射为系统现有「同意退款」流程（与订单面板的同意退款按钮同一入口，
+                    // 核身未通过时会自动弹支付宝验证弹窗）
+                    const isRefundAction = msg.card.buttonText === '去处理'
+                    const isMappedAction = isAdjustPriceAction || isDeliverAction || isRefundAction
+                    // 改价仅待付款可点（后端 adjust-price 强校验同口径）
+                    const adjustPriceEnabled = isAdjustPriceAction
+                      && !!matchedOrder
+                      && ['pending_payment', '待付款'].includes(matchedOrder.status)
+                      && !adjustingPrice
+                    // 发货仅待发货状态可点；无物流发货中/已发卡发货中禁用（与订单面板 anyActionRunning 口径一致）
+                    const deliverEnabled = isDeliverAction
+                      && !!matchedOrder
+                      && SHIPPABLE_STATUSES.includes(matchedOrder.status)
+                      && deliveringOrderNo !== matchedOrder.order_no
+                      && confirmingOrderNo !== matchedOrder.order_no
+                    // 同意退款：订单须处于退款中且有 待卖家处理(WAIT) 的退款单；
+                    // 退款单信息由 refundInfoMap 提供（refunding 订单自动拉取）
+                    const refundInfo = matchedOrder ? refundInfoMap[matchedOrder.order_no] : undefined
+                    const refundEnabled = isRefundAction
+                      && !!matchedOrder
+                      && matchedOrder.status === 'refunding'
+                      && !!refundInfo?.refundId
+                      && refundInfo.status.includes('WAIT')
+                      && agreeingRefundNo !== matchedOrder.order_no
+                    // 「修改价格/去发货/去处理」恒渲染为按钮（可点/置灰），其余动作词保持纯展示 Tag
+                    const actionDisabled = isAdjustPriceAction
+                      ? !adjustPriceEnabled
+                      : isDeliverAction ? !deliverEnabled : !refundEnabled
+                    const actionLoading = (isAdjustPriceAction && adjustingPrice
+                        && !!matchedOrder && matchedOrder.order_no === adjustPriceOrder?.order_no)
+                      || (isDeliverAction
+                        && !!matchedOrder
+                        && (deliveringOrderNo === matchedOrder.order_no || confirmingOrderNo === matchedOrder.order_no))
+                      || (isRefundAction && !!matchedOrder && agreeingRefundNo === matchedOrder.order_no)
+                    // 禁用原因提示：无订单（含旧卡片无 orderId）/ 状态不符 / 无待处理退款单
+                    const actionTitle = (() => {
+                      if (isAdjustPriceAction) {
+                        if (!matchedOrder) return '未找到对应订单'
+                        return ['pending_payment', '待付款'].includes(matchedOrder.status)
+                          ? '修改订单价格（自提订单会自动适配）'
+                          : '仅待付款订单可以改价'
+                      }
+                      if (isDeliverAction) {
+                        if (!matchedOrder) return '未找到对应订单'
+                        return SHIPPABLE_STATUSES.includes(matchedOrder.status)
+                          ? '在闲鱼确认发货（不发送卡券）'
+                          : '订单已发货或已结束，无需重复发货'
+                      }
+                      if (isRefundAction) {
+                        if (!matchedOrder) return '未找到对应订单'
+                        if (matchedOrder.status !== 'refunding') return '订单不在退款流程中'
+                        if (!refundInfo?.refundId) return '退款信息获取中，请稍后'
+                        if (!refundInfo.status.includes('WAIT')) return '该退款已处理，无需操作'
+                        return '同意后将立即原路退款给买家'
+                      }
+                      return undefined
+                    })()
+                    return (
+                  <div key={msg.messageId || idx} className={`flex ${cardIsSelf ? 'justify-end' : 'justify-start'}`}>
+                    <div className="w-[280px] max-w-full">
+                      {/* 用户名行：与普通消息一致的小字灰色名称+时间；归属自己时
+                          显示当前账号昵称，否则优先消息自带有效昵称，再用会话对方昵称兜底 */}
+                      <div className={`text-xs text-gray-400 mb-1 ${cardIsSelf ? 'text-right' : 'text-left'}`}>
+                        {cardIsSelf
+                          ? (activeAccount?.display_name || '系统通知')
+                          : isValidNick(msg.senderName)
+                          ? msg.senderName
+                          : (isValidNick(activeConversation?.otherUserName)
+                            ? activeConversation!.otherUserName
+                            : '系统通知')}
+                        <span className="ml-2">{formatTime(msg.time)}</span>
+                      </div>
+                      {/* 白底通知卡 */}
+                      <div className="rounded-xl bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-600 shadow-sm overflow-hidden">
+                        <div className="px-3 py-2.5">
+                          <p className="text-sm font-medium text-gray-800 dark:text-gray-100 break-words">{msg.card.title}</p>
+                        </div>
+                        {(msg.card.desc || msg.card.buttonText) && (
+                          <>
+                            <div className="border-t border-gray-100 dark:border-gray-700" />
+                            <div className="px-3 py-2.5">
+                              {msg.card.desc && (
+                                <p className="text-xs text-gray-500 dark:text-gray-400 break-words">{msg.card.desc}</p>
+                              )}
+                              {msg.card.buttonText && (
+                                <div className="flex justify-end mt-2">
+                                  {/* 修改价格/去发货/去处理：真实按钮（椭圆大按钮 + hover 按钮感），
+                                      点击走与订单面板一致的改价/无物流发货/同意退款流程；
+                                      状态不符或匹配不到订单时置灰（title 说明原因）；
+                                      其余动作词 fleamarket:// 网页端无法跳转，保持纯展示 */}
+                                  {isMappedAction ? (
+                                    <button
+                                      type="button"
+                                      disabled={actionDisabled}
+                                      title={actionTitle}
+                                      onClick={() => {
+                                        if (actionDisabled || !matchedOrder) return
+                                        if (isAdjustPriceAction) {
+                                          setAdjustPriceOrder(matchedOrder)
+                                        } else if (isDeliverAction) {
+                                          void handleNoLogisticsDelivery(matchedOrder.order_no)
+                                        } else {
+                                          void handleAgreeRefund(matchedOrder)
+                                        }
+                                      }}
+                                      className={`inline-flex items-center gap-1 rounded-full px-3.5 py-1 text-xs font-medium transition-colors ${
+                                        isRefundAction
+                                          ? actionDisabled
+                                            ? 'bg-red-100 text-red-400 cursor-not-allowed dark:bg-red-900/30 dark:text-red-500'
+                                            : 'bg-red-500 text-white cursor-pointer hover:bg-red-600'
+                                          : actionDisabled
+                                          ? 'bg-blue-100 text-blue-700 opacity-50 cursor-not-allowed dark:bg-blue-900/30 dark:text-blue-400'
+                                          : 'bg-blue-100 text-blue-700 cursor-pointer hover:bg-blue-200 dark:bg-blue-900/30 dark:text-blue-400 dark:hover:bg-blue-900/50'
+                                      }`}
+                                    >
+                                      {actionLoading && <Loader2 className="h-3 w-3 animate-spin" />}
+                                      {msg.card.buttonText}
+                                    </button>
+                                  ) : (
+                                    <Tag color="blue">{msg.card.buttonText}</Tag>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    </div>
                   </div>
+                    )
+                  })()
+                ) : msg.type === 'recall' || msg.type === 'system' ? (
+                  // 撤回提示与系统通知：居中浅灰圆角方形胶囊（system 文案去掉包裹的方括号）。
+                  // 距上一条消息间隔超过 5 分钟（或会话首条）时在胶囊上方显示时间
+                  (() => {
+                    const prev = messages[idx - 1]
+                    const showTime = !prev ||
+                      toTimestampMs(msg.time) - toTimestampMs(prev.time) > 5 * 60 * 1000
+                    return (
+                      <div key={msg.messageId || idx} className="flex flex-col items-center">
+                        {showTime && (
+                          <span className="text-xs text-gray-400 mb-1">{formatTime(msg.time)}</span>
+                        )}
+                        <span className="max-w-[80%] rounded-lg bg-gray-100 dark:bg-gray-800 px-3 py-1.5 text-center text-xs text-gray-500 dark:text-gray-400 break-words">
+                          {msg.type === 'system' ? msg.text.replace(/^\[|\]$/g, '') : msg.text}
+                        </span>
+                      </div>
+                    )
+                  })()
                 ) : (
                 <div
                   key={msg.messageId || idx}

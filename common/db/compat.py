@@ -1026,6 +1026,7 @@ class DBManagerCompat:
         """
         from common.models.notification_channel import NotificationChannel
         from common.models.message_notification import MessageNotification
+        from common.db.query_conditions import not_deleted
         
         async def _query(session_maker):
             async with session_maker() as session:
@@ -1035,8 +1036,16 @@ class DBManagerCompat:
                 ).join(
                     NotificationChannel,
                     MessageNotification.channel_id == NotificationChannel.id
+                ).join(
+                    XYAccount,
+                    XYAccount.id == MessageNotification.account_pk
                 ).where(
                     MessageNotification.account_identifier == cookie_id,
+                    XYAccount.account_id == cookie_id,
+                    XYAccount.owner_id == MessageNotification.owner_id,
+                    MessageNotification.owner_id == NotificationChannel.owner_id,
+                    not_deleted(MessageNotification),
+                    not_deleted(NotificationChannel),
                     MessageNotification.enabled == True,
                     NotificationChannel.enabled == True
                 ).limit(1)
@@ -1139,8 +1148,13 @@ class DBManagerCompat:
                 ).join(
                     NotificationChannel,
                     MessageNotification.channel_id == NotificationChannel.id
+                ).join(
+                    XYAccount,
+                    XYAccount.id == MessageNotification.account_pk
                 ).where(
                     MessageNotification.account_identifier == cookie_id,
+                    XYAccount.account_id == cookie_id,
+                    XYAccount.owner_id == MessageNotification.owner_id,
                     not_deleted(MessageNotification),
                     MessageNotification.owner_id == NotificationChannel.owner_id,
                     NotificationChannel.enabled == True,
@@ -1293,6 +1307,7 @@ class DBManagerCompat:
         """
         from common.models.notification_channel import NotificationChannel
         from common.models.message_notification import MessageNotification
+        from common.db.query_conditions import not_deleted
         
         async def _query(session_maker):
             async with session_maker() as session:
@@ -1301,7 +1316,15 @@ class DBManagerCompat:
                 ).join(
                     NotificationChannel,
                     MessageNotification.channel_id == NotificationChannel.id
+                ).join(
+                    XYAccount,
+                    XYAccount.id == MessageNotification.account_pk
                 ).where(
+                    XYAccount.account_id == MessageNotification.account_identifier,
+                    XYAccount.owner_id == MessageNotification.owner_id,
+                    MessageNotification.owner_id == NotificationChannel.owner_id,
+                    not_deleted(MessageNotification),
+                    not_deleted(NotificationChannel),
                     NotificationChannel.enabled == True
                 ).order_by(
                     MessageNotification.account_identifier,

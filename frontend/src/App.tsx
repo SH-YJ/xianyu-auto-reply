@@ -28,6 +28,9 @@ const ItemData = React.lazy(() => import('@/pages/data_analysis/ItemData').then(
 const Accounts = React.lazy(() => import('@/pages/accounts/Accounts').then(m => ({ default: m.Accounts })))
 const Items = React.lazy(() => import('@/pages/items/Items').then(m => ({ default: m.Items })))
 const GroupBuyCodes = React.lazy(() => import('@/pages/group-buy-codes/GroupBuyCodes').then(m => ({ default: m.GroupBuyCodes })))
+const VoucherConfigs = React.lazy(() => import('@/pages/voucher/VoucherConfigs').then(m => ({ default: m.VoucherConfigs })))
+const VoucherStores = React.lazy(() => import('@/pages/voucher/VoucherStores').then(m => ({ default: m.VoucherStores })))
+const VoucherFaqs = React.lazy(() => import('@/pages/voucher/VoucherFaqs').then(m => ({ default: m.VoucherFaqs })))
 const Orders = React.lazy(() => import('@/pages/orders/Orders').then(m => ({ default: m.Orders })))
 const Keywords = React.lazy(() => import('@/pages/keywords/Keywords').then(m => ({ default: m.Keywords })))
 const PromptTemplates = React.lazy(() => import('@/pages/promptTemplates/PromptTemplates').then(m => ({ default: m.PromptTemplates })))
@@ -361,6 +364,9 @@ function App() {
             <Route path="accounts/shared-scan" element={<SharedScanManager />} />
             <Route path="items" element={<Items />} />
             <Route path="group-buy-codes" element={<GroupBuyCodes />} />
+            <Route path="voucher-configs" element={<VoucherConfigs />} />
+            <Route path="voucher-stores" element={<VoucherStores />} />
+            <Route path="voucher-faqs" element={<VoucherFaqs />} />
             <Route path="orders" element={<Orders />} />
             <Route path="keywords" element={<Keywords />} />
             <Route path="prompt-templates" element={<PromptTemplates />} />

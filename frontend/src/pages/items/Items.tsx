@@ -6,8 +6,9 @@ import { Button } from '@/components/common/form/Button'
 import { Input } from '@/components/common/form/Input'
 import { Form } from '@/components/common/form/Form'
 import { Modal } from '@/components/common/feedback/Modal'
-import { CheckSquare, CircleDashed, Copy, Download, Edit2, ExternalLink, FileText, Loader2, Package, PackageCheck, PackageX, RefreshCw, Search, Send, ShieldCheck, Ticket, Trash2, X, Settings, Plus, MessageSquare, Bot, Unlink, ArrowUpCircle, ArrowDownCircle, Bell, BellOff, Link2, Tag as TagIcon } from 'lucide-react'
+import { CheckSquare, CircleDashed, Copy, Download, Edit2, ExternalLink, FileText, Loader2, Package, PackageCheck, PackageX, RefreshCw, Search, Send, Settings, ShieldCheck, Ticket, Trash2, X, Plus, MessageSquare, Bot, Unlink, ArrowUpCircle, ArrowDownCircle, Bell, BellOff, Link2, Tag as TagIcon } from 'lucide-react'
 import { batchDeleteItems, batchDeleteXianyuItems, batchOfflineItems, deleteItem, fetchAllItemsFromAccessibleAccounts, fetchAllItemsFromAccount, getItemsPaginated, updateItem, updateItemMultiQuantityDelivery, batchDeleteItemDefaultReply, getItemAiPrompt, saveItemAiPrompt, batchDeleteItemAiPrompt, relistItemNow, setItemMessageNotify, setItemRebateLink, type ItemFilterParams } from '@/api/items/items'
+import { getVoucherConfigs, getVoucherFaqOptions, type VoucherConfig, type VoucherFaqOption } from '@/api/voucher/voucher'
 import { PromptApplyModal } from './PromptApplyModal'
 import { getAccountDetails } from '@/api/accounts/accounts'
 import { batchClearItemRelations } from '@/api/cards/cards'
@@ -64,6 +65,41 @@ interface ItemColumnConfig {
 }
 
 const ITEM_COLUMNS_STORAGE_KEY = 'item-columns-config'
+
+// 商品AI设置弹窗的 FAQ 多选选项构建：
+// - 仅展示「已通过且启用」的 FAQ，但当前已选中的 FAQ 始终保留（便于回显待审核/停用/驳回项）
+// - label 截断标准问题 + 非 active 状态后缀 + 通用标识
+// - 已选但选项列表里不存在的 id 追加占位选项 FAQ #id，保证保存不丢失
+const FAQ_OPTION_QUESTION_MAX_LEN = 40
+
+const buildAiPromptFaqOptions = (
+  faqList: VoucherFaqOption[],
+  selectedIds: string[],
+): Array<{ value: string; label: string }> => {
+  const optionMap = new Map<string, { value: string; label: string }>()
+  const selectedSet = new Set(selectedIds)
+  for (const faq of faqList) {
+    const id = String(faq.id)
+    const isActive = faq.review_status === 'approved' && faq.enabled
+    if (!isActive && !selectedSet.has(id)) continue
+    const question = faq.canonical_question || ''
+    const truncated = question.length > FAQ_OPTION_QUESTION_MAX_LEN
+      ? `${question.slice(0, FAQ_OPTION_QUESTION_MAX_LEN)}…`
+      : question
+    let suffix = ''
+    if (faq.review_status === 'pending') suffix += '（待审核）'
+    else if (faq.review_status === 'rejected') suffix += '（已驳回）'
+    if (!faq.enabled) suffix += '（已停用）'
+    if (faq.owner_id === null || faq.owner_id === undefined) suffix += ' · 通用'
+    optionMap.set(id, { value: id, label: `${truncated}${suffix}` })
+  }
+  for (const id of selectedIds) {
+    if (!optionMap.has(id)) {
+      optionMap.set(id, { value: id, label: `FAQ #${id}` })
+    }
+  }
+  return Array.from(optionMap.values())
+}
 
 // 平台返回的 item_price 可能不带货币符号（如手动改价后同步回来），统一补齐 ¥
 const formatItemPrice = (
@@ -339,6 +375,14 @@ export function Items() {
   const [aiPromptItem, setAiPromptItem] = useState<Item | null>(null)
   const [aiPromptContent, setAiPromptContent] = useState('')
   const [aiPromptEnabled, setAiPromptEnabled] = useState(false)
+  // 绑定的团购券配置ID（'' 表示不使用）
+  const [aiPromptVoucherConfigId, setAiPromptVoucherConfigId] = useState('')
+  // 可供绑定的团购券配置列表
+  const [voucherConfigList, setVoucherConfigList] = useState<VoucherConfig[]>([])
+  // 绑定的 FAQ ID 列表（多选，多个商品可共享同一 FAQ）
+  const [aiPromptFaqIds, setAiPromptFaqIds] = useState<string[]>([])
+  // 当前用户可见的 FAQ 选项列表
+  const [faqOptionList, setFaqOptionList] = useState<VoucherFaqOption[]>([])
   const [savingAiPrompt, setSavingAiPrompt] = useState(false)
   // 从模板导入弹窗（应用到商品提示词）
   const [showPromptApplyModal, setShowPromptApplyModal] = useState(false)
@@ -918,17 +962,50 @@ export function Items() {
   // ==================== AI设置 ====================
 
   // 打开AI设置配置弹窗：先取数，数据就绪后再挂载弹窗，
-  // 避免「spinner→内容」高度突变造成的闪动；取数失败也打开（按未配置处理）
+  // 避免「spinner→内容」高度突变造成的闪动
   const handleOpenAiPrompt = async (item: Item) => {
-    try {
-      const result = await getItemAiPrompt(item.cookie_id, item.item_id)
-      const data = result.success ? result.data : undefined
-      setAiPromptContent(data?.ai_prompt || '')
-      setAiPromptEnabled(Boolean(data?.ai_reply_enabled))
-    } catch {
-      setAiPromptContent('')
-      setAiPromptEnabled(false)
+    // 并行加载商品AI设置、可绑定的团购券配置列表与可见 FAQ 选项
+    const [promptOutcome, configsOutcome, faqOptionsOutcome] = await Promise.all([
+      getItemAiPrompt(item.cookie_id, item.item_id)
+        .then((res) => ({ ok: true as const, res }))
+        .catch((error: unknown) => ({ ok: false as const, error })),
+      getVoucherConfigs({ page: 1, page_size: 100 })
+        .then((res) => ({ ok: true as const, res }))
+        .catch((error: unknown) => ({ ok: false as const, error })),
+      getVoucherFaqOptions()
+        .then((res) => ({ ok: true as const, res }))
+        .catch((error: unknown) => ({ ok: false as const, error })),
+    ])
+    // AI 设置读取失败时不能以默认空值打开弹窗，否则保存会清空原设置并解绑配置/FAQ
+    if (!promptOutcome.ok) {
+      addToast({ type: 'error', message: getApiErrorMessage(promptOutcome.error, '加载商品AI设置失败') })
+      return
     }
+    if (!promptOutcome.res?.success) {
+      addToast({ type: 'error', message: promptOutcome.res?.message || '加载商品AI设置失败' })
+      return
+    }
+    const data = promptOutcome.res.data
+    setAiPromptContent(data?.ai_prompt || '')
+    setAiPromptEnabled(Boolean(data?.ai_reply_enabled))
+    // 始终保留已绑定配置ID；配置列表加载失败时由下拉占位选项回显，保存不会误清为 null
+    setAiPromptVoucherConfigId(
+      data?.voucher_config_id !== null && data?.voucher_config_id !== undefined
+        ? String(data.voucher_config_id)
+        : ''
+    )
+    setVoucherConfigList(
+      configsOutcome.ok && configsOutcome.res?.success ? (configsOutcome.res.data?.list ?? []) : []
+    )
+    // FAQ 选项加载失败不阻止打开弹窗：绑定 id 仍来自 prompt 响应的 faq_ids
+    setFaqOptionList(
+      faqOptionsOutcome.ok && faqOptionsOutcome.res?.success
+        ? (faqOptionsOutcome.res.data?.list ?? [])
+        : []
+    )
+    setAiPromptFaqIds(
+      Array.isArray(data?.faq_ids) ? data.faq_ids.map((id) => String(id)) : []
+    )
     setAiPromptItem(item)
   }
 
@@ -937,6 +1014,10 @@ export function Items() {
     setAiPromptItem(null)
     setAiPromptContent('')
     setAiPromptEnabled(false)
+    setAiPromptVoucherConfigId('')
+    setVoucherConfigList([])
+    setAiPromptFaqIds([])
+    setFaqOptionList([])
   }
 
   // 保存AI设置配置
@@ -944,11 +1025,21 @@ export function Items() {
     if (!aiPromptItem) return
     setSavingAiPrompt(true)
     try {
+      const parsedVoucherConfigId = aiPromptVoucherConfigId ? Number(aiPromptVoucherConfigId) : null
+      const voucherConfigId =
+        parsedVoucherConfigId !== null && Number.isFinite(parsedVoucherConfigId)
+          ? parsedVoucherConfigId
+          : null
+      const faqIds = aiPromptFaqIds
+        .map((value) => Number(value))
+        .filter((value) => Number.isFinite(value) && value > 0)
       const result = await saveItemAiPrompt(
         aiPromptItem.cookie_id,
         aiPromptItem.item_id,
         aiPromptContent,
-        aiPromptEnabled
+        aiPromptEnabled,
+        voucherConfigId,
+        faqIds
       )
       if (result.success) {
         addToast({ type: 'success', message: '商品AI设置已保存' })
@@ -973,7 +1064,9 @@ export function Items() {
         aiPromptItem.cookie_id,
         aiPromptItem.item_id,
         '',
-        aiPromptEnabled
+        aiPromptEnabled,
+        null,
+        []
       )
       if (result.success) {
         addToast({ type: 'success', message: '商品AI提示词已删除' })
@@ -2070,7 +2163,7 @@ export function Items() {
             <>
               <Button type="danger"
                 onClick={() => setDeleteAiPromptConfirm(true)}
-                disabled={savingAiPrompt || !aiPromptContent}
+                disabled={savingAiPrompt || (!aiPromptContent && !aiPromptVoucherConfigId && aiPromptFaqIds.length === 0)}
               >
                 删除配置
               </Button>
@@ -2109,6 +2202,39 @@ export function Items() {
               onChange={(e) => setAiPromptEnabled(e.target.checked)}
             />
           </label>
+          <div className="input-group">
+            <label className="input-label">团购券配置</label>
+            <Select
+              value={aiPromptVoucherConfigId}
+              onChange={setAiPromptVoucherConfigId}
+              options={[
+                { value: '', label: '不使用（无团购券配置）' },
+                ...voucherConfigList.map((c) => ({ value: String(c.id), label: c.name })),
+                // 已绑定配置可能不在前 100 条列表中，补一个占位选项避免回显为空
+                ...(aiPromptVoucherConfigId && !voucherConfigList.some((c) => String(c.id) === aiPromptVoucherConfigId)
+                  ? [{ value: aiPromptVoucherConfigId, label: `配置 #${aiPromptVoucherConfigId}` }]
+                  : []),
+              ]}
+              placeholder="不使用（无团购券配置）"
+            />
+            <p className="text-xs text-gray-500 mt-1">
+              可复用的团购券配置（适用门店 / 套餐 / 使用规则），在「团购券配置」页面维护
+            </p>
+          </div>
+          <div className="input-group">
+            <label className="input-label">关联 FAQ</label>
+            <Select
+              mode="multiple"
+              showSearch
+              value={aiPromptFaqIds}
+              onChange={setAiPromptFaqIds}
+              options={buildAiPromptFaqOptions(faqOptionList, aiPromptFaqIds)}
+              placeholder="选择该商品可用的 FAQ（可多选）"
+            />
+            <p className="text-xs text-gray-500 mt-1">
+              可多选，多个商品可共享同一 FAQ；已绑定且「已通过且启用」的 FAQ 会注入 AI 事实数据，AI 检索无商品级命中时会回退全局通用 FAQ，可在「FAQ 管理」维护
+            </p>
+          </div>
           <div className="input-group">
             <div className="flex items-center justify-between mb-1">
               <label className="input-label mb-0">AI提示词内容</label>

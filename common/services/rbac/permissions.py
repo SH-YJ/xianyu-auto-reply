@@ -98,6 +98,16 @@ PERMISSION_DEFS: tuple[PermissionDef, ...] = (
     PermissionDef("online-chat-new", "在线聊天", "聊天与回复", path="/online-chat-new", icon="MessageSquare"),
     PermissionDef("items", "商品管理", "账号与商品", path="/items", icon="Package"),
     PermissionDef("group-buy-codes", "团购券码", "账号与商品", path="/group-buy-codes", icon="QrCode"),
+    PermissionDef(
+        "voucher-ai",
+        "AI客服配置",
+        "账号与商品",
+        sub_menus=(
+            SubMenuDef("voucher-configs", "团购券配置", "/voucher-configs", "SlidersHorizontal"),
+            SubMenuDef("voucher-stores", "门店管理", "/voucher-stores", "Store"),
+            SubMenuDef("voucher-faqs", "FAQ 管理", "/voucher-faqs", "MessageSquarePlus"),
+        ),
+    ),
     PermissionDef("cards", "卡券管理", "账号与商品", path="/cards", icon="Ticket"),
     PermissionDef("orders", "订单管理", "账号与商品", is_viewable=True, path="/orders", icon="ShoppingCart"),
     PermissionDef(
